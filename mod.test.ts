@@ -4671,35 +4671,40 @@ Deno.test("$? tracks last exit status without leaking to env", async () => {
 });
 
 Deno.test("quoted variables preserve whitespace, tilde stays literal, and unquoted whitespace splits words", async () => {
-  const argsScript = "console.log(JSON.stringify(Deno.args))";
+  const $args = mk$(
+    new CommandBuilder().registerCommand("dump-args", (ctx) => {
+      ctx.stdout.writeLine(JSON.stringify(ctx.args));
+      return { code: 0 };
+    }),
+  );
   // quoted variable preserves leading, trailing, repeated spaces, tabs, and newlines
   assertEquals(
-    await $`deno eval ${argsScript} "$X"`.env("X", "  a   b  ").text(),
+    await $args`dump-args "$X"`.env("X", "  a   b  ").text(),
     '["  a   b  "]',
   );
   assertEquals(
-    await $`deno eval ${argsScript} "x$X-y"`.env("X", " a ").text(),
+    await $args`dump-args "x$X-y"`.env("X", " a ").text(),
     '["x a -y"]',
   );
   assertEquals(
-    await $`deno eval ${argsScript} "$X"`.env("X", "\tfoo\n").text(),
+    await $args`dump-args "$X"`.env("X", "\tfoo\n").text(),
     '["\\tfoo\\n"]',
   );
 
   // tilde with spaces or glob metacharacters is neither split nor glob-expanded
   const homeVar = process.platform === "win32" ? "USERPROFILE" : "HOME";
   assertEquals(
-    await $`deno eval ${argsScript} ~/foo`.env(homeVar, "/Users/John Doe*").failglob().text(),
+    await $args`dump-args ~/foo`.env(homeVar, "/Users/John Doe*").failglob().text(),
     '["/Users/John Doe*/foo"]',
   );
 
   // unquoted variable leading/trailing whitespace splits adjacent text into separate words
   assertEquals(
-    await $`deno eval ${argsScript} a$X`.env("X", " b").text(),
+    await $args`dump-args a$X`.env("X", " b").text(),
     '["a","b"]',
   );
   assertEquals(
-    await $`deno eval ${argsScript} $X/c`.env("X", "b ").text(),
+    await $args`dump-args $X/c`.env("X", "b ").text(),
     '["b","/c"]',
   );
 });
@@ -4720,7 +4725,7 @@ Deno.test("exportEnv does not double-apply cd changes in boolean lists and appli
       tempDir.join("sub").mkdirSync();
       // if cd changes were replayed at the end of the boolean list, cd sub would fail with ENOENT after rm
       await $`cd sub && cd .. && rm -rf sub`.cwd(tempDir).exportEnv();
-      assertEquals(process.cwd(), tempDir.realPathSync().toString());
+      assertEquals(fs.realpathSync(process.cwd()), tempDir.realPathSync().toString());
     });
     await $`echo ok`.env("SHELL_PR3_UNSET_TEST", undefined).exportEnv();
     assertEquals(process.env.SHELL_PR3_UNSET_TEST, undefined);
@@ -4736,9 +4741,12 @@ Deno.test("exportEnv does not double-apply cd changes in boolean lists and appli
 });
 
 Deno.test("cd updates PWD in exported env vars for child processes", async () => {
-  const srcDir = path.resolve("./src");
-  const out = await $`cd src && printenv PWD`.env("PWD", process.cwd()).text();
-  assertEquals(out, srcDir);
+  await withTempDir(async (tempDir) => {
+    const subDir = tempDir.join("sub");
+    subDir.mkdirSync();
+    const out = await $`cd sub && printenv PWD`.cwd(tempDir).env("PWD", tempDir.toString()).text();
+    assertEquals(fs.realpathSync(out), subDir.realPathSync().toString());
+  });
 });
 
 Deno.test("trailing comment line does not trigger multi-line errexit", async () => {
