@@ -163,15 +163,50 @@ Deno.test("FsFile: readSync returns null on EOF", async () => {
   }
 });
 
-Deno.test("FsFile: close is idempotent and doesn't throw on reuse", async () => {
+Deno.test("FsFile: close is idempotent and does not close a recycled fd", async () => {
+  {
+    await using tempDir = await createTempDir();
+    const dir = tempDir.path;
+    const filePath1 = path.join(dir.toString(), "a.txt");
+    const filePath2 = path.join(dir.toString(), "b.txt");
+    fs.writeFileSync(filePath1, "hi");
+    fs.writeFileSync(filePath2, "ok");
+    const file1 = await open(filePath1, { read: true });
+    file1.close();
+    // opening another file on POSIX typically reuses the just-closed fd number
+    const file2 = await open(filePath2, { read: true });
+    try {
+      file1.close(); // second close must be a no-op and leave file2 open
+      // reading or writing through the already-closed handle must fail with EBADF
+      // rather than touching the recycled fd
+      const readErr = await assertRejects(() => file1.read(new Uint8Array(4)));
+      assertEquals((readErr as NodeJS.ErrnoException).code, "EBADF");
+      const writeErr = await assertRejects(() => file1.write(new Uint8Array([1])));
+      assertEquals((writeErr as NodeJS.ErrnoException).code, "EBADF");
+
+      const buf = new Uint8Array(16);
+      const n = await file2.read(buf);
+      assertEquals(n, 2);
+      assertEquals(new TextDecoder().decode(buf.subarray(0, n!)), "ok");
+    } finally {
+      file2.close();
+    }
+  }
+});
+
+Deno.test("FsFile: zero-length read returns 0 rather than EOF", async () => {
   {
     await using tempDir = await createTempDir();
     const dir = tempDir.path;
     const filePath = path.join(dir.toString(), "a.txt");
-    fs.writeFileSync(filePath, "hi");
+    fs.writeFileSync(filePath, "hello");
     const file = await open(filePath, { read: true });
-    file.close();
-    file.close(); // second close should be a no-op, not throw
+    try {
+      assertEquals(await file.read(new Uint8Array(0)), 0);
+      assertEquals(file.readSync(new Uint8Array(0)), 0);
+    } finally {
+      file.close();
+    }
   }
 });
 

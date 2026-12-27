@@ -18,6 +18,7 @@ import {
   type ProcessTrackerEvent,
   ShellError,
   type Signal,
+  stdin,
   type TrackedProcess,
   whichRealEnv,
 } from "./mod.ts";
@@ -4341,3 +4342,102 @@ Deno.test("processTracker: removeListener stops notifications", async () => {
   await $`deno eval 'console.log(1)'`.processTracker(tracker).text();
   assertEquals(events.length, 0);
 });
+
+Deno.test("stdin.read rejects asynchronously on an already-aborted signal and handles zero-length reads", async () => {
+  const ac = new AbortController();
+  const reason = new Error("already aborted");
+  ac.abort(reason);
+  // must return a rejected promise rather than throwing synchronously
+  const promise = stdin.read(new Uint8Array(8), { signal: ac.signal });
+  await assertRejects(() => promise, Error, "already aborted");
+  assertEquals(await stdin.read(new Uint8Array(0)), 0);
+});
+
+Deno.test("stdin.read returns null without hanging after EOF", async () => {
+  const script = `
+    import { stdin } from "./mod.ts";
+    const buf = new Uint8Array(16);
+    const r1 = await stdin.read(buf);
+    const r2 = await stdin.read(buf);
+    console.log(JSON.stringify([r1, r2]));
+  `;
+  const out = await $`deno eval ${script}`.stdin("null").text();
+  assertEquals(out, "[null,null]");
+});
+
+Deno.test("async file redirects flush set, shopt, and command-not-found output", async () => {
+  await withTempDir(async (tempDir) => {
+    await $`set -o > set.txt`.cwd(tempDir);
+    assertStringIncludes(tempDir.join("set.txt").readTextSync(), "pipefail\toff");
+
+    await $`shopt > shopt.txt`.cwd(tempDir);
+    assertStringIncludes(tempDir.join("shopt.txt").readTextSync(), "globstar\ton");
+
+    const res = await $`definitely_not_a_real_cmd_xyz 2> err.txt`.cwd(tempDir).noThrow();
+    assertEquals(res.code, 127);
+    assertStringIncludes(tempDir.join("err.txt").readTextSync(), "definitely_not_a_real_cmd_xyz: command not found");
+  });
+});
+
+Deno.test(
+  "O_NONBLOCK stdout and stderr pipes handle large inherit and inheritPiped output cleanly",
+  { ignore: process.platform !== "linux" || typeof (globalThis as any).Deno?.version?.deno !== "string" },
+  async () => {
+    const driver = `
+import fcntl, os, subprocess, sys, time
+
+expected = b"0123456789abcdef" * 16384  # 256 KiB
+
+def run_case(inner, target_fd=1):
+    r, w = os.pipe()
+    fcntl.fcntl(w, fcntl.F_SETFL, fcntl.fcntl(w, fcntl.F_GETFL) | os.O_NONBLOCK)
+    kwargs = {"stdout": w, "stderr": subprocess.PIPE} if target_fd == 1 else {"stdout": subprocess.PIPE, "stderr": w}
+    p = subprocess.Popen(["deno", "eval", inner], **kwargs)
+    os.close(w)
+    time.sleep(0.1)
+    chunks = []
+    while True:
+        # misaligned reads to exercise partial pipe free-space boundaries
+        data = os.read(r, 7777)
+        if not data:
+            break
+        chunks.append(data)
+        time.sleep(0.001)
+    os.close(r)
+    other_out, other_err = p.communicate(timeout=10)
+    out = b"".join(chunks)
+    if p.returncode != 0 or out != expected:
+        diag = (other_err if target_fd == 1 else other_out) or b""
+        sys.stderr.write(f"FAIL fd={target_fd} rc={p.returncode} len={len(out)} expected={len(expected)} diag={diag.decode()}\\n")
+        sys.exit(1)
+
+stdout_writer = "import sys; sys.stdout.buffer.write(b'0123456789abcdef' * 16384); sys.stdout.buffer.flush()"
+stderr_writer = "import sys; sys.stderr.buffer.write(b'0123456789abcdef' * 16384); sys.stderr.buffer.flush()"
+# inherit on stdout must succeed and still preserve the "inherit" CommandResult contract
+run_case(f"""
+import $ from "./mod.ts";
+const r = await $\`python3 -c {stdout_writer!r}\`;
+let threwInherit = false;
+try {{ void r.stdout; }} catch (e) {{ threwInherit = String(e).includes("was inherit"); }}
+if (!threwInherit) throw new Error("expected stdout access to report inherit");
+""", target_fd=1)
+# inherit on stderr must also handle O_NONBLOCK cleanly
+run_case(f"""
+import $ from "./mod.ts";
+const r = await $\`python3 -c {stderr_writer!r}\`;
+let threwInherit = false;
+try {{ void r.stderr; }} catch (e) {{ threwInherit = String(e).includes("was inherit"); }}
+if (!threwInherit) throw new Error("expected stderr access to report inherit");
+""", target_fd=2)
+# inheritPiped must deliver exact bytes without corruption or hanging
+run_case(f"""
+import $ from "./mod.ts";
+const r = await $\`python3 -c {stdout_writer!r}\`.stdout("inheritPiped");
+if (r.stdoutBytes.length !== {len(expected)}) throw new Error("wrong captured length: " + r.stdoutBytes.length);
+""", target_fd=1)
+print("OK")
+`;
+    const out = await $`python3 -c ${driver}`.text();
+    assertEquals(out, "OK");
+  },
+);

@@ -35,7 +35,13 @@ import {
 } from "./common.ts";
 import type { ProcessTracker } from "./processTracker.ts";
 import type { Signal } from "./signal.ts";
-import { stderr as stderrStream, stdout as stdoutStream } from "./streams.ts";
+import {
+  shouldPipeInheritedStdio,
+  stderr as stderrStream,
+  stderrAsyncWriter,
+  stdout as stdoutStream,
+  stdoutAsyncWriter,
+} from "./streams.ts";
 import { ByteRingBuffer } from "./byteRingBuffer.ts";
 import {
   type AwaitableReadable,
@@ -1302,6 +1308,10 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
   const resolvedTailWriterOptions = state.tailDisplay !== false
     ? resolveTailWriterOptions(state.tailDisplay, getDisplayCommandText(state.command), Boolean(state.printCommand))
     : undefined;
+  const pipeInheritStdout = (state.stdout.kind === "inherit" || state.stdout.kind === "inheritPiped")
+    && shouldPipeInheritedStdio(1);
+  const pipeInheritStderr = (state.stderr.kind === "inherit" || state.stderr.kind === "inheritPiped")
+    && shouldPipeInheritedStdio(2);
   const [stdoutBuffer, stderrBuffer, combinedBuffer, tailWriters] = getBuffers();
   // ring buffers retaining the trailing N bytes of each captured stream so
   // they can be appended to the thrown error message. allocated up front
@@ -1328,18 +1338,28 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
     if (captureStdout) stdoutErrorRing = new ByteRingBuffer(errorTailMaxBytes);
     if (captureStderr) stderrErrorRing = new ByteRingBuffer(errorTailMaxBytes);
   }
-  // when tailDisplay or errorTail needs to tap a stream that would
-  // otherwise bypass our writer chain (an "inherit" stream connects the
-  // child directly to the parent's fd; a "null" stream wires the child to
-  // /dev/null at the OS level), force the shell-level kind to a piped
-  // variant so the executable handler reads bytes back through our chain
-  // and our wrapped writer (which forwards to stdoutStream / NullPipeWriter
-  // as appropriate) gets a chance to see them. user-facing
-  // `state.stdout.kind` stays unchanged so callers observing the builder
-  // see what they configured.
+  // when tailDisplay, errorTail, or non-blocking/Jupyter stdio forwarding needs
+  // to tap a stream that would otherwise bypass our writer chain (an "inherit"
+  // stream connects the child directly to the parent's fd; a "null" stream
+  // wires the child to /dev/null at the OS level), force the shell-level kind
+  // to a piped variant so the executable handler reads bytes back through our
+  // chain and our wrapped writer (which forwards to stdoutStream /
+  // stdoutAsyncWriter / NullPipeWriter as appropriate) gets a chance to handle
+  // them. user-facing `state.stdout.kind` stays unchanged so callers observing
+  // the builder see what they configured.
   const tailEnabled = state.tailDisplay !== false;
-  const stdoutShellKind = resolveShellKind(state.stdout.kind, tailEnabled, stdoutErrorRing != null);
-  const stderrShellKind = resolveShellKind(state.stderr.kind, tailEnabled, stderrErrorRing != null);
+  const stdoutShellKind = resolveShellKind(
+    state.stdout.kind,
+    tailEnabled,
+    stdoutErrorRing != null,
+    pipeInheritStdout,
+  );
+  const stderrShellKind = resolveShellKind(
+    state.stderr.kind,
+    tailEnabled,
+    stderrErrorRing != null,
+    pipeInheritStderr,
+  );
   const stdoutInner = stdoutBuffer === "null"
     ? new NullPipeWriter()
     : stdoutBuffer === "inherit"
@@ -1519,8 +1539,8 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
     if (stdoutTail != null) tailWriters.push(stdoutTail);
     if (stderrTail != null) tailWriters.push(stderrTail);
 
-    const stdoutBuffer = getOutputBuffer(stdoutStream, state.stdout, stdoutTail);
-    const stderrBuffer = getOutputBuffer(stderrStream, state.stderr, stderrTail);
+    const stdoutBuffer = getOutputBuffer(stdoutStream, stdoutAsyncWriter, pipeInheritStdout, state.stdout, stdoutTail);
+    const stderrBuffer = getOutputBuffer(stderrStream, stderrAsyncWriter, pipeInheritStderr, state.stderr, stderrTail);
     if (state.combinedStdoutStderr) {
       if (typeof stdoutBuffer === "string" || typeof stderrBuffer === "string") {
         throw new Error("Internal programming error. Expected writers for stdout and stderr.");
@@ -1549,6 +1569,8 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
 
     function getOutputBuffer(
       inheritWriter: WriterSync,
+      asyncInheritWriter: Writer,
+      pipeInherit: boolean,
       { kind, options }: ShellPipeWriterKindWithOptions,
       tail: InheritTailWriter | undefined,
     ) {
@@ -1586,13 +1608,21 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
             return tail;
           } else if (hasProgressBars) {
             return new InheritStaticTextBypassWriter(inheritWriter);
+          } else if (pipeInherit) {
+            return asyncInheritWriter;
           } else {
             return "inherit";
           }
         case "piped":
           return new PipedBuffer();
         case "inheritPiped":
-          return new CapturingBufferWriterSync(tail ?? inheritWriter, new Buffer());
+          if (tail != null) {
+            return new CapturingBufferWriterSync(tail, new Buffer());
+          } else if (pipeInherit) {
+            return new CapturingBufferWriter(asyncInheritWriter, new Buffer());
+          } else {
+            return new CapturingBufferWriterSync(inheritWriter, new Buffer());
+          }
         case "null":
           return "null";
         default: {
@@ -1623,6 +1653,8 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
     } else if (buffer instanceof InheritTailWriter) {
       // already finalized via the tailWriters loop; there's no capture for
       // a plain inherit + tailDisplay stream so map it back to "inherit".
+      return "inherit";
+    } else if (buffer === stdoutAsyncWriter || buffer === stderrAsyncWriter) {
       return "inherit";
     } else if (buffer instanceof PipedBuffer) {
       buffer.close();
@@ -1873,20 +1905,22 @@ function shouldCaptureForErrorTail(
 }
 
 /** Resolve the shell-level pipe kind given the user-facing kind and whether
- * any tap (tailDisplay / errorTail) needs the bytes to flow through our
- * writer chain. "inherit" and "null" both bypass our chain at the OS level,
- * so they need to be promoted to a piped variant when something will tap
- * them. tailDisplay can only tap "inherit" (canTail rejects "null"), so
- * "null" is only promoted when errorTail is capturing this stream —
- * otherwise the OS-level discard stays the fast path. */
+ * any tap (`tailDisplay` / `errorTail`) or non-blocking/Jupyter stdio
+ * forwarding (`pipeInherit`) needs the bytes to flow through our writer chain.
+ * "inherit" and "null" both bypass our chain at the OS level, so they need to
+ * be promoted to a piped variant when something will tap or forward them. */
 function resolveShellKind(
   userKind: ShellPipeWriterKind,
   tailEnabled: boolean,
   errorTailEnabled: boolean,
+  pipeInherit: boolean,
 ): ShellPipeWriterKind {
-  if (!tailEnabled && !errorTailEnabled) return userKind;
-  if (userKind === "inherit") return "inheritPiped";
-  if (userKind === "null" && errorTailEnabled) return "piped";
+  if (userKind === "inherit" && (tailEnabled || errorTailEnabled || pipeInherit)) {
+    return "inheritPiped";
+  }
+  if (userKind === "null" && errorTailEnabled) {
+    return "piped";
+  }
   return userKind;
 }
 

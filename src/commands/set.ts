@@ -21,7 +21,7 @@ function findShortFlag(arg: string): ShellOption | undefined {
   return SHORT_FLAGS[arg[1]];
 }
 
-export function setCommand(context: CommandContext): ExecuteResult | Promise<ExecuteResult> {
+export async function setCommand(context: CommandContext): Promise<ExecuteResult> {
   const args = context.args;
   if (args.length === 0) {
     return { code: 0 };
@@ -31,7 +31,7 @@ export function setCommand(context: CommandContext): ExecuteResult | Promise<Exe
   if (args.length === 1 && args[0] === "-o") {
     const opts = context.shellOptions;
     for (const [name, flag] of NAMED_OPTIONS) {
-      context.stdout.writeLine(`${name}\t${opts[flag] ? "on" : "off"}`);
+      await context.stdout.writeLine(`${name}\t${opts[flag] ? "on" : "off"}`);
     }
     return { code: 0 };
   }
@@ -40,7 +40,7 @@ export function setCommand(context: CommandContext): ExecuteResult | Promise<Exe
   if (args.length === 1 && args[0] === "+o") {
     const opts = context.shellOptions;
     for (const [name, flag] of NAMED_OPTIONS) {
-      context.stdout.writeLine(`set ${opts[flag] ? "-o" : "+o"} ${name}`);
+      await context.stdout.writeLine(`set ${opts[flag] ? "-o" : "+o"} ${name}`);
     }
     return { code: 0 };
   }

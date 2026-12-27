@@ -104,12 +104,27 @@ export function createExecutableCommand(
       const readStderrTask = pipeStringVals.stderr === "piped"
         ? readStdOutOrErr(p.stderr(), context.stderr)
         : Promise.resolve();
-      const [exitCode] = await Promise.all([
-        p.waitExitCode()
-          .catch((err) => Promise.reject(checkMapCwdNotExistsError(cwd, err))),
-        readStdoutTask,
-        readStderrTask,
-      ]);
+      const waitExitTask = p.waitExitCode()
+        .catch((err) => Promise.reject(checkMapCwdNotExistsError(cwd, err)));
+      let exitCode: number;
+      try {
+        [exitCode] = await Promise.all([
+          waitExitTask,
+          readStdoutTask,
+          readStderrTask,
+        ]);
+      } catch (err) {
+        // if a pipe writer rejects (e.g. EPIPE or a broken WritableStream)
+        // while the child is still running, kill and reap it before exiting so
+        // it doesn't stay orphaned or unregister prematurely from ProcessTracker
+        try {
+          p.kill("SIGKILL");
+        } catch {
+          // ignore if already exited
+        }
+        await Promise.allSettled([waitExitTask, readStdoutTask, readStderrTask]);
+        throw err;
+      }
       if (stdinError != null) {
         return {
           code: 1,
