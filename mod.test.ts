@@ -4354,14 +4354,18 @@ Deno.test("stdin.read rejects asynchronously on an already-aborted signal and ha
 });
 
 Deno.test("stdin.read returns null without hanging after EOF", async () => {
+  const isCompiledJs = import.meta.url.endsWith(".js");
+  const modUrl = new URL(isCompiledJs ? "./mod.js" : "./mod.ts", import.meta.url).href;
   const script = `
-    import { stdin } from "./mod.ts";
+    import { stdin } from ${JSON.stringify(modUrl)};
     const buf = new Uint8Array(16);
     const r1 = await stdin.read(buf);
     const r2 = await stdin.read(buf);
     console.log(JSON.stringify([r1, r2]));
   `;
-  const out = await $`deno eval ${script}`.stdin("null").text();
+  const out = isCompiledJs
+    ? await $`${process.execPath} --input-type=module -e ${script}`.stdin("null").text()
+    : await $`deno eval ${script}`.stdin("null").text();
   assertEquals(out, "[null,null]");
 });
 
@@ -4381,8 +4385,12 @@ Deno.test("async file redirects flush set, shopt, and command-not-found output",
 
 Deno.test(
   "O_NONBLOCK stdout and stderr pipes handle large inherit and inheritPiped output cleanly",
-  { ignore: process.platform !== "linux" || typeof (globalThis as any).Deno?.version?.deno !== "string" },
+  {
+    ignore: process.platform !== "linux"
+      || typeof (process.versions as Record<string, string | undefined>)?.deno !== "string",
+  },
   async () => {
+    const modUrl = JSON.stringify(new URL("./mod.ts", import.meta.url).href);
     const driver = `
 import fcntl, os, subprocess, sys, time
 
@@ -4415,7 +4423,7 @@ stdout_writer = "import sys; sys.stdout.buffer.write(b'0123456789abcdef' * 16384
 stderr_writer = "import sys; sys.stderr.buffer.write(b'0123456789abcdef' * 16384); sys.stderr.buffer.flush()"
 # inherit on stdout must succeed and still preserve the "inherit" CommandResult contract
 run_case(f"""
-import $ from "./mod.ts";
+import $ from ${modUrl};
 const r = await $\`python3 -c {stdout_writer!r}\`;
 let threwInherit = false;
 try {{ void r.stdout; }} catch (e) {{ threwInherit = String(e).includes("was inherit"); }}
@@ -4423,7 +4431,7 @@ if (!threwInherit) throw new Error("expected stdout access to report inherit");
 """, target_fd=1)
 # inherit on stderr must also handle O_NONBLOCK cleanly
 run_case(f"""
-import $ from "./mod.ts";
+import $ from ${modUrl};
 const r = await $\`python3 -c {stderr_writer!r}\`;
 let threwInherit = false;
 try {{ void r.stderr; }} catch (e) {{ threwInherit = String(e).includes("was inherit"); }}
@@ -4431,7 +4439,7 @@ if (!threwInherit) throw new Error("expected stderr access to report inherit");
 """, target_fd=2)
 # inheritPiped must deliver exact bytes without corruption or hanging
 run_case(f"""
-import $ from "./mod.ts";
+import $ from ${modUrl};
 const r = await $\`python3 -c {stdout_writer!r}\`.stdout("inheritPiped");
 if (r.stdoutBytes.length !== {len(expected)}) throw new Error("wrong captured length: " + r.stdoutBytes.length);
 """, target_fd=1)

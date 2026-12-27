@@ -178,9 +178,13 @@ export async function writeAll(fd: number, data: Uint8Array): Promise<number> {
  * under Node shims that define a partial `globalThis.Deno` for tests).
  * @internal */
 export function getDenoGlobal(): any | undefined {
+  // process.versions.deno is only set in actual Deno runtimes, not under Node
+  // shims such as @deno/shim-deno or deno-test that populate globalThis.Deno
+  if (typeof (process.versions as Record<string, string | undefined>)?.deno !== "string") {
+    return undefined;
+  }
   // dnt-shim-ignore
-  const denoGlobal = (globalThis as any).Deno;
-  return typeof denoGlobal?.version?.deno === "string" ? denoGlobal : undefined;
+  return (globalThis as any).Deno;
 }
 
 /** Returns whether kernel stdio descriptor `fd` (1 or 2) currently has
