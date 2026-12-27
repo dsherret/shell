@@ -33,6 +33,7 @@ import {
   LoggerTreeBox,
   symbols,
 } from "./common.ts";
+import { open } from "./fsFile.ts";
 import type { ProcessTracker } from "./processTracker.ts";
 import type { Signal } from "./signal.ts";
 import {
@@ -117,13 +118,17 @@ export interface CommandBuilderStateCommand {
   redirectCommandRefs?: Map<number, CommandBuilder> | undefined;
 }
 
+type DeferredStdinResource =
+  | { stream: ReadableStream<Uint8Array>; dispose?: () => void | Promise<void> }
+  | { reader: Reader; dispose?: () => void | Promise<void> };
+
 interface CommandBuilderState {
   command: Readonly<CommandBuilderStateCommand> | undefined;
   stdin:
     | "inherit"
     | "null"
     | Box<Reader | ReadableStream<Uint8Array> | "consumed">
-    | Deferred<ReadableStream<Uint8Array> | Reader>;
+    | Deferred<ReadableStream<Uint8Array> | Reader | DeferredStdinResource>;
   combinedStdoutStderr: boolean;
   stdout: ShellPipeWriterKindWithOptions;
   stderr: ShellPipeWriterKindWithOptions;
@@ -138,7 +143,7 @@ interface CommandBuilderState {
   printCommand: boolean;
   printCommandLogger: LoggerTreeBox;
   timeout: number | undefined;
-  signal: KillSignal | undefined;
+  signals: (KillSignal | AbortSignal)[] | undefined;
   processTracker: ProcessTracker | undefined;
   encoding: string | undefined;
   shellOptions: Partial<ShellOptionsState>;
@@ -218,7 +223,8 @@ export const setCommandTextStateSymbol: unique symbol = Symbol();
 // can reach the private members
 /** @internal */
 export let getCommandBuilderState: (builder: CommandBuilder) => Readonly<CommandBuilderState>;
-// replaces the signal without `.signal()`'s permanent link to the previous one
+// replaces the builder's signal list with a single linked signal so
+// `ownSignals` aren't attached a second time when spawned
 let commandBuilderWithSignal: (builder: CommandBuilder, signal: KillSignal) => CommandBuilder;
 // like `.spawn()`, but resolves async `beforeCommand` hooks first instead of
 // throwing when any are registered (the child is wrapped because it's itself
@@ -262,7 +268,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
     getCommandBuilderState = (builder) => builder.#state;
     commandBuilderWithSignal = (builder, signal) =>
       builder.#newWithState((state) => {
-        state.signal = signal;
+        state.signals = [signal];
       });
     spawnCommandBuilderAsync = async (builder) => ({
       child: parseAndSpawnCommand(await builder.#resolveStateForSpawn()),
@@ -293,7 +299,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
       (cmd) => console.error(colors.white(">"), colors.blue(cmd)),
     ),
     timeout: undefined,
-    signal: undefined,
+    signals: undefined,
     processTracker: undefined,
     encoding: undefined,
     shellOptions: {},
@@ -327,7 +333,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
       printCommand: state.printCommand,
       printCommandLogger: state.printCommandLogger.createChild(),
       timeout: state.timeout,
-      signal: state.signal,
+      signals: state.signals,
       processTracker: state.processTracker,
       encoding: state.encoding,
       shellOptions: { ...state.shellOptions },
@@ -562,11 +568,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    */
   signal(signal: KillSignal | AbortSignal): CommandBuilder {
     return this.#newWithState((state) => {
-      const killSignal = signal instanceof KillSignal ? signal : killSignalFromAbortSignal(signal);
-      if (state.signal != null) {
-        state.signal.linkChild(killSignal);
-      }
-      state.signal = killSignal;
+      state.signals = state.signals == null ? [signal] : [...state.signals, signal];
     });
   }
 
@@ -614,12 +616,43 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
         state.stdin = new Deferred(() => new Buffer(reader));
       } else if (reader instanceof Path) {
         state.stdin = new Deferred(async () => {
-          const file = await reader.open();
-          return file.readable;
+          const file = await open(reader.toString(), { read: true });
+          return {
+            reader: file,
+            dispose() {
+              file.close();
+            },
+          };
         });
       } else if (reader instanceof CommandBuilder) {
-        state.stdin = new Deferred(() => {
-          return reader.stdout("piped").spawn().stdout();
+        state.stdin = new Deferred(async () => {
+          const child = reader.stdout("piped").spawn();
+          let stream: ReadableStream<Uint8Array>;
+          try {
+            stream = child.stdout();
+          } catch (err) {
+            // child spawned but its stdout can't be streamed (e.g.
+            // captureCombined), so kill and reap it before surfacing the error
+            child.kill();
+            try {
+              await child;
+            } catch {
+              // ignore
+            }
+            throw err;
+          }
+          return {
+            stream,
+            async dispose() {
+              // streamReader.cancel() already signals the child when the stream
+              // was still open; wait for it to finish cleanly
+              try {
+                await child;
+              } catch {
+                // ignore — upstream was killed because downstream finished
+              }
+            },
+          };
         });
       } else if (isAwaitableReadable(reader)) {
         const awaitable = reader;
@@ -1227,23 +1260,48 @@ export class CommandChild extends Promise<CommandResult> {
 
   #bufferToStream(buffer: PipedBuffer) {
     const self = this;
+    let closed = false;
     // todo(dsherret): stdout and stderr should use a pull model
     return new ReadableStream<Uint8Array>({
       start(controller) {
         buffer.setListener({
           writeSync(data) {
-            controller.enqueue(data);
+            if (closed) {
+              return data.length;
+            }
+            try {
+              controller.enqueue(data);
+            } catch {
+              closed = true;
+            }
             return data.length;
           },
           setError(err: Error) {
-            controller.error(err);
+            if (closed) {
+              return;
+            }
+            closed = true;
+            try {
+              controller.error(err);
+            } catch {
+              // ignore if already cancelled or closed
+            }
           },
           close() {
-            controller.close();
+            if (closed) {
+              return;
+            }
+            closed = true;
+            try {
+              controller.close();
+            } catch {
+              // ignore if already cancelled or closed
+            }
           },
         });
       },
       cancel(_reason) {
+        closed = true;
         self.kill();
       },
     });
@@ -1269,117 +1327,142 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
 
   const disposables: Disposable[] = [];
   const asyncDisposables: AsyncDisposable[] = [];
+  const setupRollbacks: Disposable[] = [];
+  const tailWriters: InheritTailWriter[] = [];
 
-  const parentSignal = state.signal;
   const killSignalController = new KillController();
-  if (parentSignal != null) {
-    const parentSignalListener = (signal: Signal) => {
-      killSignalController.kill(signal);
-    };
-    parentSignal.addListener(parentSignalListener);
-    // if the parent was already aborted before the listener was added,
-    // propagate immediately since sendSignalToState already ran, replaying its
-    // original signal so the specific abort exit code is preserved
-    if (parentSignal.aborted) {
-      killSignalController.kill(getAbortedSignal(parentSignal));
-    }
-    disposables.push({
-      [Symbol.dispose]() {
-        parentSignal.removeListener(parentSignalListener);
-      },
-    });
-  }
   let timedOut = false;
-  if (state.timeout != null) {
-    const timeoutId = setTimeout(() => {
-      timedOut = true;
-      killSignalController.kill();
-    }, state.timeout);
-    disposables.push({
-      [Symbol.dispose]() {
-        clearTimeout(timeoutId);
-      },
-    });
-  }
-  // resolve tail config up front so the InheritTailWriter is constructed in
-  // its final state — applying header/errorHeader/promote AFTER the writer
-  // has registered with the renderer can leave a one-tick window where the
-  // pinned region paints without a header.
-  const resolvedTailWriterOptions = state.tailDisplay !== false
-    ? resolveTailWriterOptions(state.tailDisplay, getDisplayCommandText(state.command), Boolean(state.printCommand))
-    : undefined;
-  const pipeInheritStdout = (state.stdout.kind === "inherit" || state.stdout.kind === "inheritPiped")
-    && shouldPipeInheritedStdio(1);
-  const pipeInheritStderr = (state.stderr.kind === "inherit" || state.stderr.kind === "inheritPiped")
-    && shouldPipeInheritedStdio(2);
-  const [stdoutBuffer, stderrBuffer, combinedBuffer, tailWriters] = getBuffers();
-  // ring buffers retaining the trailing N bytes of each captured stream so
-  // they can be appended to the thrown error message. allocated up front
-  // (before the writer chain is built) so the tap can be inserted between
-  // ShellPipeWriter and whatever the inner sink is — this is what makes
-  // the capture work even when the user piped output to a child command,
-  // a file, or a WritableStream where they otherwise wouldn't see it.
-  // skipped for terminal-bound streams ("inherit" / "inheritPiped") since
-  // the user already watched those bytes scroll by — surfacing them again
-  // in the error would just be noise.
-  const errorTail = state.errorTail;
-  const errorTailMaxBytes = errorTail === false ? 0 : errorTail.maxBytes ?? DEFAULT_ERROR_TAIL_BYTES;
-  const errorTailCombined = errorTail !== false && errorTail.combined === true;
-  const captureStdout = shouldCaptureForErrorTail(errorTail, "stdout", state.stdout.kind);
-  const captureStderr = shouldCaptureForErrorTail(errorTail, "stderr", state.stderr.kind);
+  let stdoutBuffer: ReturnType<typeof getBuffers>[0];
+  let stderrBuffer: ReturnType<typeof getBuffers>[1];
+  let combinedBuffer: ReturnType<typeof getBuffers>[2];
   let stdoutErrorRing: ByteRingBuffer | undefined;
   let stderrErrorRing: ByteRingBuffer | undefined;
   let combinedErrorRing: ByteRingBuffer | undefined;
-  if (errorTailCombined && (captureStdout || captureStderr)) {
-    combinedErrorRing = new ByteRingBuffer(errorTailMaxBytes);
-    if (captureStdout) stdoutErrorRing = combinedErrorRing;
-    if (captureStderr) stderrErrorRing = combinedErrorRing;
-  } else {
-    if (captureStdout) stdoutErrorRing = new ByteRingBuffer(errorTailMaxBytes);
-    if (captureStderr) stderrErrorRing = new ByteRingBuffer(errorTailMaxBytes);
-  }
-  // when tailDisplay, errorTail, or non-blocking/Jupyter stdio forwarding needs
-  // to tap a stream that would otherwise bypass our writer chain (an "inherit"
-  // stream connects the child directly to the parent's fd; a "null" stream
-  // wires the child to /dev/null at the OS level), force the shell-level kind
-  // to a piped variant so the executable handler reads bytes back through our
-  // chain and our wrapped writer (which forwards to stdoutStream /
-  // stdoutAsyncWriter / NullPipeWriter as appropriate) gets a chance to handle
-  // them. user-facing `state.stdout.kind` stays unchanged so callers observing
-  // the builder see what they configured.
-  const tailEnabled = state.tailDisplay !== false;
-  const stdoutShellKind = resolveShellKind(
-    state.stdout.kind,
-    tailEnabled,
-    stdoutErrorRing != null,
-    pipeInheritStdout,
-  );
-  const stderrShellKind = resolveShellKind(
-    state.stderr.kind,
-    tailEnabled,
-    stderrErrorRing != null,
-    pipeInheritStderr,
-  );
-  const stdoutInner = stdoutBuffer === "null"
-    ? new NullPipeWriter()
-    : stdoutBuffer === "inherit"
-    ? stdoutStream
-    : stdoutBuffer;
-  const stderrInner = stderrBuffer === "null"
-    ? new NullPipeWriter()
-    : stderrBuffer === "inherit"
-    ? stderrStream
-    : stderrBuffer;
-  const stdout = new ShellPipeWriter(
-    stdoutShellKind,
-    stdoutErrorRing != null ? wrapWithErrorTailCapture(stdoutInner, stdoutErrorRing) : stdoutInner,
-  );
-  const stderr = new ShellPipeWriter(
-    stderrShellKind,
-    stderrErrorRing != null ? wrapWithErrorTailCapture(stderrInner, stderrErrorRing) : stderrInner,
-  );
+  let stdout: ShellPipeWriter;
+  let stderr: ShellPipeWriter;
   const { text: commandText, fds, commandRefs } = state.command;
   const signal = killSignalController.signal;
+
+  try {
+    if (state.signals != null && state.signals.length > 0) {
+      disposables.push(...attachParentSignals(state.signals, killSignalController));
+    }
+    if (state.timeout != null) {
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        killSignalController.kill();
+      }, state.timeout);
+      disposables.push({
+        [Symbol.dispose]() {
+          clearTimeout(timeoutId);
+        },
+      });
+    }
+    // resolve tail config up front so the InheritTailWriter is constructed in
+    // its final state — applying header/errorHeader/promote AFTER the writer
+    // has registered with the renderer can leave a one-tick window where the
+    // pinned region paints without a header.
+    const resolvedTailWriterOptions = state.tailDisplay !== false
+      ? resolveTailWriterOptions(state.tailDisplay, getDisplayCommandText(state.command), Boolean(state.printCommand))
+      : undefined;
+    const pipeInheritStdout = (state.stdout.kind === "inherit" || state.stdout.kind === "inheritPiped")
+      && shouldPipeInheritedStdio(1);
+    const pipeInheritStderr = (state.stderr.kind === "inherit" || state.stderr.kind === "inheritPiped")
+      && shouldPipeInheritedStdio(2);
+    [stdoutBuffer, stderrBuffer, combinedBuffer] = getBuffers(
+      resolvedTailWriterOptions,
+      pipeInheritStdout,
+      pipeInheritStderr,
+    );
+    // ring buffers retaining the trailing N bytes of each captured stream so
+    // they can be appended to the thrown error message. allocated up front
+    // (before the writer chain is built) so the tap can be inserted between
+    // ShellPipeWriter and whatever the inner sink is — this is what makes
+    // the capture work even when the user piped output to a child command,
+    // a file, or a WritableStream where they otherwise wouldn't see it.
+    // skipped for terminal-bound streams ("inherit" / "inheritPiped") since
+    // the user already watched those bytes scroll by — surfacing them again
+    // in the error would just be noise.
+    const errorTail = state.errorTail;
+    const errorTailMaxBytes = errorTail === false ? 0 : errorTail.maxBytes ?? DEFAULT_ERROR_TAIL_BYTES;
+    const errorTailCombined = errorTail !== false && errorTail.combined === true;
+    const captureStdout = shouldCaptureForErrorTail(errorTail, "stdout", state.stdout.kind);
+    const captureStderr = shouldCaptureForErrorTail(errorTail, "stderr", state.stderr.kind);
+    if (errorTailCombined && (captureStdout || captureStderr)) {
+      combinedErrorRing = new ByteRingBuffer(errorTailMaxBytes);
+      if (captureStdout) stdoutErrorRing = combinedErrorRing;
+      if (captureStderr) stderrErrorRing = combinedErrorRing;
+    } else {
+      if (captureStdout) stdoutErrorRing = new ByteRingBuffer(errorTailMaxBytes);
+      if (captureStderr) stderrErrorRing = new ByteRingBuffer(errorTailMaxBytes);
+    }
+    // when tailDisplay, errorTail, or non-blocking/Jupyter stdio forwarding needs
+    // to tap a stream that would otherwise bypass our writer chain (an "inherit"
+    // stream connects the child directly to the parent's fd; a "null" stream
+    // wires the child to /dev/null at the OS level), force the shell-level kind
+    // to a piped variant so the executable handler reads bytes back through our
+    // chain and our wrapped writer (which forwards to stdoutStream /
+    // stdoutAsyncWriter / NullPipeWriter as appropriate) gets a chance to handle
+    // them. user-facing `state.stdout.kind` stays unchanged so callers observing
+    // the builder see what they configured.
+    const tailEnabled = state.tailDisplay !== false;
+    const stdoutShellKind = resolveShellKind(
+      state.stdout.kind,
+      tailEnabled,
+      stdoutErrorRing != null,
+      pipeInheritStdout,
+    );
+    const stderrShellKind = resolveShellKind(
+      state.stderr.kind,
+      tailEnabled,
+      stderrErrorRing != null,
+      pipeInheritStderr,
+    );
+    const stdoutInner = stdoutBuffer === "null"
+      ? new NullPipeWriter()
+      : stdoutBuffer === "inherit"
+      ? stdoutStream
+      : stdoutBuffer;
+    const stderrInner = stderrBuffer === "null"
+      ? new NullPipeWriter()
+      : stderrBuffer === "inherit"
+      ? stderrStream
+      : stderrBuffer;
+    stdout = new ShellPipeWriter(
+      stdoutShellKind,
+      stdoutErrorRing != null ? wrapWithErrorTailCapture(stdoutInner, stdoutErrorRing) : stdoutInner,
+    );
+    stderr = new ShellPipeWriter(
+      stderrShellKind,
+      stderrErrorRing != null ? wrapWithErrorTailCapture(stderrInner, stderrErrorRing) : stderrInner,
+    );
+  } catch (err) {
+    // release any timers, signal listeners, fds, stream locks, or tail scopes
+    // acquired before the setup failure (synchronously, without closing
+    // caller-owned WritableStreams that were never written to)
+    for (const tw of tailWriters) {
+      try {
+        tw.finalizeForError();
+      } catch {
+        // ignore
+      }
+    }
+    for (const rollback of setupRollbacks) {
+      try {
+        rollback[Symbol.dispose]();
+      } catch {
+        // ignore
+      }
+    }
+    for (const disposable of disposables) {
+      try {
+        disposable[Symbol.dispose]();
+      } catch {
+        // ignore
+      }
+    }
+    throw err;
+  }
 
   return new CommandChild(async (resolve, reject) => {
     try {
@@ -1394,9 +1477,9 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
       if (commandRefs != null) {
         replaceCommandRefSentinels(list);
       }
-      const stdin = await takeStdin();
+      const stdinHandle = await takeStdin();
       let code = await spawn(list, {
-        stdin: stdin instanceof ReadableStream ? readerFromStreamReader(stdin.getReader()) : stdin,
+        stdin: stdinHandle.reader,
         stdout,
         stderr,
         env: buildEnv(state.env, state.clearEnv),
@@ -1417,11 +1500,7 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
         }
         const noThrow = state.noThrow instanceof Array ? state.noThrow.includes(code) : state.noThrow;
         if (!noThrow) {
-          if (stdin instanceof ReadableStream) {
-            if (!stdin.locked) {
-              stdin.cancel();
-            }
-          }
+          await stdinHandle.cancelOnFailure?.();
           throw new ShellError({
             exitCode: code,
             timedOut,
@@ -1491,7 +1570,10 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
     }
   }
 
-  async function takeStdin() {
+  async function takeStdin(): Promise<{
+    reader: "inherit" | "null" | Reader;
+    cancelOnFailure?: () => Promise<void>;
+  }> {
     if (state.stdin instanceof Box) {
       const stdin = state.stdin.value;
       if (stdin === "consumed") {
@@ -1502,25 +1584,108 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
         );
       }
       state.stdin.value = "consumed";
-      return stdin;
-    } else if (state.stdin instanceof Deferred) {
-      const stdin = await state.stdin.create();
       if (stdin instanceof ReadableStream) {
-        asyncDisposables.push({
-          async [Symbol.asyncDispose]() {
-            if (!stdin.locked) {
-              await stdin.cancel();
+        const streamReader = stdin.getReader();
+        disposables.push({
+          [Symbol.dispose]() {
+            try {
+              streamReader.releaseLock();
+            } catch {
+              // ignore if a read is still pending on the user-owned stream
             }
           },
         });
+        return {
+          reader: readerFromStreamReader(streamReader),
+          async cancelOnFailure() {
+            try {
+              await streamReader.cancel();
+            } catch {
+              // ignore, the stream may have errored
+            }
+            try {
+              streamReader.releaseLock();
+            } catch {
+              // ignore
+            }
+          },
+        };
       }
-      return stdin;
+      return { reader: stdin };
+    } else if (state.stdin instanceof Deferred) {
+      const created = await state.stdin.create();
+      if (created instanceof ReadableStream) {
+        const streamReader = created.getReader();
+        asyncDisposables.push({
+          async [Symbol.asyncDispose]() {
+            try {
+              await streamReader.cancel();
+            } catch {
+              // ignore, the stream may have errored
+            }
+            try {
+              streamReader.releaseLock();
+            } catch {
+              // ignore
+            }
+          },
+        });
+        return { reader: readerFromStreamReader(streamReader) };
+      }
+      if ("stream" in created) {
+        let streamReader: ReadableStreamDefaultReader<Uint8Array>;
+        try {
+          streamReader = created.stream.getReader();
+        } catch (err) {
+          if (created.dispose != null) {
+            try {
+              await created.dispose();
+            } catch {
+              // ignore
+            }
+          }
+          throw err;
+        }
+        asyncDisposables.push({
+          async [Symbol.asyncDispose]() {
+            try {
+              await streamReader.cancel();
+            } catch {
+              // ignore, the stream may have errored
+            }
+            try {
+              streamReader.releaseLock();
+            } catch {
+              // ignore
+            }
+            if (created.dispose != null) {
+              await created.dispose();
+            }
+          },
+        });
+        return { reader: readerFromStreamReader(streamReader) };
+      }
+      if ("reader" in created) {
+        if (created.dispose != null) {
+          asyncDisposables.push({
+            async [Symbol.asyncDispose]() {
+              await created.dispose!();
+            },
+          });
+        }
+        return { reader: created.reader };
+      }
+      return { reader: created };
     } else {
-      return state.stdin;
+      return { reader: state.stdin };
     }
   }
 
-  function getBuffers() {
+  function getBuffers(
+    resolvedTailWriterOptions: InheritTailWriterOptions | undefined,
+    pipeInheritStdout: boolean,
+    pipeInheritStderr: boolean,
+  ) {
     const hasProgressBars = staticText.hasText();
     // when tailDisplay is on, wrap any terminal-bound stream in an
     // InheritTailWriter. when both stdout and stderr are tailed, share the
@@ -1530,13 +1695,12 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
     const stdoutTail = tailOpts && canTail(state.stdout.kind)
       ? new InheritTailWriter(stdoutStream, tailOpts)
       : undefined;
+    if (stdoutTail != null) tailWriters.push(stdoutTail);
     const stderrTail = tailOpts && canTail(state.stderr.kind)
       ? (stdoutTail != null
         ? new InheritTailWriter(stderrStream, stdoutTail)
         : new InheritTailWriter(stderrStream, tailOpts))
       : undefined;
-    const tailWriters: InheritTailWriter[] = [];
-    if (stdoutTail != null) tailWriters.push(stdoutTail);
     if (stderrTail != null) tailWriters.push(stderrTail);
 
     const stdoutBuffer = getOutputBuffer(stdoutStream, stdoutAsyncWriter, pipeInheritStdout, state.stdout, stdoutTail);
@@ -1550,10 +1714,9 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
         getCapturingBuffer(stdoutBuffer, combinedBuffer),
         getCapturingBuffer(stderrBuffer, combinedBuffer),
         combinedBuffer,
-        tailWriters,
       ] as const;
     }
-    return [stdoutBuffer, stderrBuffer, undefined, tailWriters] as const;
+    return [stdoutBuffer, stderrBuffer, undefined] as const;
 
     function canTail(kind: ShellPipeWriterKind): boolean {
       return kind === "inherit" || kind === "inheritPiped";
@@ -1585,6 +1748,11 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
           return file;
         } else if (kind instanceof WritableStream) {
           const streamWriter = kind.getWriter();
+          setupRollbacks.push({
+            [Symbol.dispose]() {
+              streamWriter.releaseLock();
+            },
+          });
           asyncDisposables.push({
             async [Symbol.asyncDispose]() {
               streamWriter.releaseLock();
@@ -2079,22 +2247,16 @@ export function linkInterpolatedCommandSignals(
   outerSignal: KillSignal | undefined,
 ): { builder: CommandBuilder; kill(): void; unsubscribe(): void } {
   const controller = new KillController();
-  const links: { unsubscribe(): void }[] = [];
-  const ownSignal = getCommandBuilderState(refBuilder).signal;
+  const parentSignals: (KillSignal | AbortSignal)[] = [];
+  // outer signal comes first so its abort reason wins when both are already aborted
   if (outerSignal != null) {
-    links.push(outerSignal.linkChild(controller.signal));
+    parentSignals.push(outerSignal);
   }
-  if (ownSignal != null) {
-    links.push(ownSignal.linkChild(controller.signal));
+  const ownSignals = getCommandBuilderState(refBuilder).signals;
+  if (ownSignals != null) {
+    parentSignals.push(...ownSignals);
   }
-  // linkChild only forwards future kills, so replay an already-aborted signal
-  // with its original signal to preserve the specific abort exit code. When
-  // both are aborted the outer (evaluating command's) signal wins.
-  const abortedSignal = (outerSignal != null ? getAbortedSignal(outerSignal) : undefined)
-    ?? (ownSignal != null ? getAbortedSignal(ownSignal) : undefined);
-  if (abortedSignal != null) {
-    controller.kill(abortedSignal);
-  }
+  const links = attachParentSignals(parentSignals, controller);
   return {
     builder: commandBuilderWithSignal(refBuilder, controller.signal),
     kill() {
@@ -2102,7 +2264,7 @@ export function linkInterpolatedCommandSignals(
     },
     unsubscribe() {
       for (const link of links) {
-        link.unsubscribe();
+        link[Symbol.dispose]();
       }
     },
   };
@@ -2418,17 +2580,49 @@ export class KillSignal {
   }
 }
 
-/** Bridges a standard AbortSignal to a KillSignal, mapping abort to SIGTERM. */
-function killSignalFromAbortSignal(abortSignal: AbortSignal): KillSignal {
-  const controller = new KillController();
-  if (abortSignal.aborted) {
-    controller.kill("SIGTERM");
-  } else {
-    abortSignal.addEventListener("abort", () => {
-      controller.kill("SIGTERM");
-    }, { once: true });
+/** Attaches parent `KillSignal` / `AbortSignal` sources to `controller`,
+ * replaying the first already-aborted signal and returning disposables that
+ * detach every registered listener. */
+function attachParentSignals(
+  signals: readonly (KillSignal | AbortSignal)[],
+  controller: KillController,
+): Disposable[] {
+  const disposables: Disposable[] = [];
+  let abortedSignal: Signal | undefined;
+  for (const parent of signals) {
+    if (parent instanceof KillSignal) {
+      const listener = (sig: Signal) => {
+        controller.kill(sig);
+      };
+      parent.addListener(listener);
+      disposables.push({
+        [Symbol.dispose]() {
+          parent.removeListener(listener);
+        },
+      });
+      if (abortedSignal == null && parent.aborted) {
+        abortedSignal = getAbortedSignal(parent) ?? "SIGTERM";
+      }
+    } else {
+      if (parent.aborted) {
+        abortedSignal ??= "SIGTERM";
+      } else {
+        const listener = () => {
+          controller.kill("SIGTERM");
+        };
+        parent.addEventListener("abort", listener, { once: true });
+        disposables.push({
+          [Symbol.dispose]() {
+            parent.removeEventListener("abort", listener);
+          },
+        });
+      }
+    }
   }
-  return controller.signal;
+  if (abortedSignal != null) {
+    controller.kill(abortedSignal);
+  }
+  return disposables;
 }
 
 function sendSignalToState(state: KillSignalState, signal: Signal) {

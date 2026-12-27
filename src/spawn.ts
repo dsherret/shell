@@ -1,4 +1,5 @@
 import * as cp from "node:child_process";
+import * as os from "node:os";
 import { Readable, Writable } from "node:stream";
 import { getSignalAbortCode } from "./command.ts";
 import { isWindows } from "./common.ts";
@@ -50,11 +51,12 @@ export function spawnCommand(path: string, options: SpawnCommandOptions): Spawne
     },
   );
   const exitResolvers = Promise.withResolvers<number>();
-  child.on("exit", (code) => {
-    if (code == null && receivedSignal != null) {
-      exitResolvers.resolve(getSignalAbortCode(receivedSignal) ?? 1);
+  child.on("exit", (code, signal) => {
+    if (code != null) {
+      exitResolvers.resolve(code);
     } else {
-      exitResolvers.resolve(code ?? 0);
+      const effectiveSignal = (signal as Signal | null) ?? receivedSignal;
+      exitResolvers.resolve(effectiveSignal != null ? getSignalExitCode(effectiveSignal) : 1);
     }
   });
   child.on("error", (err) => {
@@ -68,7 +70,7 @@ export function spawnCommand(path: string, options: SpawnCommandOptions): Spawne
       return Writable.toWeb(child.stdin!);
     },
     kill(signo?: Signal) {
-      receivedSignal = signo;
+      receivedSignal = signo ?? "SIGTERM";
       child.kill(signo as any);
     },
     waitExitCode() {
@@ -124,6 +126,15 @@ function escapeCmdArgument(arg: string, doubleEscapeMetaChars: boolean): string 
     arg = arg.replace(cmdMetaCharsRegex, "^$1");
   }
   return arg;
+}
+
+function getSignalExitCode(signal: Signal): number {
+  const abortCode = getSignalAbortCode(signal);
+  if (abortCode != null) {
+    return abortCode;
+  }
+  const signalNumber = (os.constants.signals as Record<string, number | undefined>)[signal];
+  return signalNumber != null ? 128 + signalNumber : 1;
 }
 
 function toNodeStdio(stdio: "inherit" | "null" | "piped") {

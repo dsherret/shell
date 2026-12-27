@@ -994,12 +994,32 @@ export async function pipeReaderToWritable(
 ) {
   using abortedPromise = abortSignalToPromise(signal);
   const writer = writable.getWriter();
+  const readOpts = { signal };
   try {
     while (!signal.aborted) {
       const buffer = new Uint8Array(1024);
-      const length = await Promise.race([abortedPromise.promise, reader.read(buffer)]);
-      if (length === 0 || length == null) {
+      let length: number | null | void;
+      try {
+        // pass `{ signal }` for readers that support cancellation (such as
+        // `stdin`) so listeners detach cleanly instead of stealing bytes later
+        length = await Promise.race([
+          abortedPromise.promise,
+          (reader as { read(p: Uint8Array, options?: { signal?: AbortSignal }): Promise<number | null> }).read(
+            buffer,
+            readOpts,
+          ),
+        ]);
+      } catch (err) {
+        if (signal.aborted) {
+          break;
+        }
+        throw err;
+      }
+      if (length == null) {
         break;
+      }
+      if (length === 0) {
+        continue;
       }
       try {
         await writer.write(buffer.subarray(0, length));
@@ -1014,6 +1034,11 @@ export async function pipeReaderToWritable(
       await writer.close();
     } catch {
       // already closed or errored because the other end went away
+    }
+    try {
+      writer.releaseLock();
+    } catch {
+      // ignore
     }
   }
 }

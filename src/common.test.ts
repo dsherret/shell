@@ -1,7 +1,14 @@
 import { assertEquals } from "@std/assert";
 import { Buffer } from "@std/io/buffer";
 import * as path from "node:path";
-import { delayToMs, errorToString, getExecutableShebang, resolvePath, TreeBox } from "./common.ts";
+import {
+  abortSignalToPromise,
+  delayToMs,
+  errorToString,
+  getExecutableShebang,
+  resolvePath,
+  TreeBox,
+} from "./common.ts";
 
 Deno.test("should get delay value", () => {
   assertEquals(delayToMs(10), 10);
@@ -137,4 +144,11 @@ Deno.test("gets the executable shebang when it exists", async () => {
     await get("testing"),
     undefined,
   );
+});
+
+Deno.test("abortSignalToPromise resolves immediately for an already-aborted signal", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  using aborted = abortSignalToPromise(controller.signal);
+  await aborted.promise;
 });

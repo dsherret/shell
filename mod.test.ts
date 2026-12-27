@@ -4449,3 +4449,150 @@ print("OK")
     assertEquals(out, "OK");
   },
 );
+
+Deno.test(
+  "external signal termination reports non-zero exit code instead of 0",
+  { ignore: process.platform === "win32" },
+  async () => {
+    for (const [sig, expectedCode] of [["SIGKILL", 137], ["SIGHUP", 129]] as const) {
+      const tracker = new ProcessTracker();
+      tracker.addListener((event) => {
+        if (event.kind === "spawned") {
+          process.kill(event.process.pid, sig);
+        }
+      });
+      const res = await $`deno eval 'await new Promise(() => {})'`.processTracker(tracker).noThrow();
+      assertEquals(res.code, expectedCode);
+    }
+  },
+);
+
+Deno.test("cancelling child.stdout() stream does not throw on subsequent close or writes", async () => {
+  const cancelled = Promise.withResolvers<void>();
+  const $local = mk$(new CommandBuilder().registerCommand("late-writer", async (ctx) => {
+    await ctx.stdout.writeLine("first");
+    await cancelled.promise;
+    // writing after cancellation must not throw on the closed stream controller
+    await ctx.stdout.writeLine("after-cancel");
+    return { code: 0 };
+  }));
+  const child = $local`late-writer`.stdout("piped").noThrow().spawn();
+  const reader = child.stdout().getReader();
+  const first = await reader.read();
+  assert(!first.done);
+  await reader.cancel();
+  cancelled.resolve();
+  const result = await child;
+  assertEquals(result.code, 0);
+});
+
+Deno.test("pipe kills and reaps upstream command once when downstream exits early", async () => {
+  const receivedSignals: Signal[] = [];
+  const $local = mk$(new CommandBuilder().registerCommand("slow-producer", async (ctx) => {
+    const done = Promise.withResolvers<void>();
+    ctx.signal.addListener((sig) => {
+      receivedSignals.push(sig);
+      done.resolve();
+    });
+    await done.promise;
+    return { code: 124 };
+  }));
+  const start = Date.now();
+  const out = await $local`slow-producer`.pipe($`echo done`).text();
+  assertEquals(out, "done");
+  assert(Date.now() - start < 5000);
+  assertEquals(receivedSignals, ["SIGTERM"]);
+});
+
+Deno.test("stdin(Path) closes its file descriptor when command exits without reading", async () => {
+  await withTempDir(async (tempDir) => {
+    const file = tempDir.join("unused.txt");
+    file.writeSync("hello world");
+    const out = await $`echo done`.stdin(file).text();
+    assertEquals(out, "done");
+  });
+});
+
+Deno.test("pipeReaderToWritable skips zero-length reads without premature EOF", async () => {
+  const chunks = [
+    new Uint8Array(0),
+    new TextEncoder().encode("hello"),
+    new Uint8Array(0),
+    new TextEncoder().encode("!"),
+  ];
+  let i = 0;
+  const reader = {
+    read(p: Uint8Array): Promise<number | null> {
+      if (i >= chunks.length) return Promise.resolve(null);
+      const chunk = chunks[i++];
+      p.set(chunk);
+      return Promise.resolve(chunk.length);
+    },
+  };
+  const out = await $`deno eval 'await Deno.stdin.readable.pipeTo(Deno.stdout.writable);'`.stdin(reader).text();
+  assertEquals(out, "hello!");
+});
+
+Deno.test("chaining .signal() does not mutate caller KillSignals and replays already-aborted parents", async () => {
+  const parent = new KillController();
+  const child = new KillController();
+  const builder = $`sleep 60`.signal(parent.signal).signal(child.signal).noThrow();
+  parent.kill("SIGINT");
+  // killing parent must not permanently abort the caller-owned child KillSignal
+  assertEquals(child.signal.aborted, false);
+  const res = await builder;
+  assertEquals(res.code, 124);
+
+  // chaining a fresh signal onto an already-aborted parent still aborts
+  const fresh = new KillController();
+  const res2 = await $`sleep 60`.signal(parent.signal).signal(fresh.signal).noThrow();
+  assertEquals(res2.code, 124);
+  assertEquals(fresh.signal.aborted, false);
+
+  // chaining an already-aborted AbortSignal with a fresh KillSignal still aborts
+  const ac = new AbortController();
+  ac.abort();
+  const fresh2 = new KillController();
+  const res3 = await $`sleep 60`.signal(ac.signal).signal(fresh2.signal).noThrow();
+  assertEquals(res3.code, 124);
+  assertEquals(fresh2.signal.aborted, false);
+});
+
+Deno.test("setup error in spawn cleans up previously acquired timers, streams, and files without closing caller streams", async () => {
+  await withTempDir(async (tempDir) => {
+    const goodPath = tempDir.join("good.txt");
+    const badPath = tempDir.join("missing-dir/bad.txt");
+    let streamClosed = false;
+    const chunks: Uint8Array[] = [];
+    const stream = new WritableStream<Uint8Array>({
+      write(chunk) {
+        chunks.push(chunk);
+      },
+      close() {
+        streamClosed = true;
+      },
+    });
+    const lockedStream = new WritableStream<Uint8Array>();
+    const lock = lockedStream.getWriter();
+    try {
+      // throws opening badPath after timeout + goodPath were already acquired
+      assertThrows(() => {
+        $`echo hi`.timeout("60s").stdout(goodPath).stderr(badPath).spawn();
+      });
+      // throws locking lockedStream after timeout + stream lock were already acquired
+      assertThrows(() => {
+        $`echo hi`.timeout("60s").stdout(stream).stderr(lockedStream).spawn();
+      });
+      // stream must be unlocked AND still open/writable for the caller
+      assertEquals(stream.locked, false);
+      assertEquals(streamClosed, false);
+      const w = stream.getWriter();
+      await w.write(new Uint8Array([42]));
+      await w.close();
+      assertEquals(chunks.length, 1);
+    } finally {
+      lock.releaseLock();
+      await lockedStream.close();
+    }
+  });
+});

@@ -6,6 +6,7 @@ import {
   getAbortedSignal,
   getCommandBuilderState,
   KillController,
+  type KillSignal,
   linkInterpolatedCommandSignals,
 } from "./command.ts";
 
@@ -62,7 +63,7 @@ Deno.test("linkInterpolatedCommandSignals replays an already-aborted outer signa
   const outer = new KillController();
   outer.kill("SIGINT");
   const linked = linkInterpolatedCommandSignals(new CommandBuilder(), outer.signal);
-  const signal = getCommandBuilderState(linked.builder).signal!;
+  const signal = getCommandBuilderState(linked.builder).signals![0] as KillSignal;
   assertEquals(getAbortedSignal(signal), "SIGINT");
   assertEquals(signal.abortedExitCode, 130);
   linked.unsubscribe();
@@ -72,7 +73,7 @@ Deno.test("linkInterpolatedCommandSignals replays an already-aborted own signal 
   const own = new KillController();
   own.kill("SIGQUIT");
   const linked = linkInterpolatedCommandSignals(new CommandBuilder().signal(own.signal), undefined);
-  const signal = getCommandBuilderState(linked.builder).signal!;
+  const signal = getCommandBuilderState(linked.builder).signals![0] as KillSignal;
   assertEquals(getAbortedSignal(signal), "SIGQUIT");
   assertEquals(signal.abortedExitCode, 131);
   linked.unsubscribe();
@@ -84,14 +85,14 @@ Deno.test("linkInterpolatedCommandSignals lets the outer signal win when both ar
   const own = new KillController();
   own.kill("SIGQUIT");
   const linked = linkInterpolatedCommandSignals(new CommandBuilder().signal(own.signal), outer.signal);
-  const signal = getCommandBuilderState(linked.builder).signal!;
+  const signal = getCommandBuilderState(linked.builder).signals![0] as KillSignal;
   assertEquals(getAbortedSignal(signal), "SIGINT");
   linked.unsubscribe();
 });
 
 Deno.test("linkInterpolatedCommandSignals leaves a non-aborted signal alone", () => {
   const linked = linkInterpolatedCommandSignals(new CommandBuilder(), undefined);
-  const signal = getCommandBuilderState(linked.builder).signal!;
+  const signal = getCommandBuilderState(linked.builder).signals![0] as KillSignal;
   assertEquals(signal.aborted, false);
   assertEquals(getAbortedSignal(signal), undefined);
   linked.unsubscribe();

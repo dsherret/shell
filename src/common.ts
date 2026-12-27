@@ -271,6 +271,13 @@ async function readFirstLine(reader: Reader) {
 
 export function abortSignalToPromise(signal: AbortSignal) {
   const { resolve, promise } = Promise.withResolvers<void>();
+  if (signal.aborted) {
+    resolve();
+    return {
+      [Symbol.dispose]() {},
+      promise,
+    };
+  }
 
   const listener = () => {
     signal.removeEventListener("abort", listener);
