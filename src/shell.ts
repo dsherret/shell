@@ -1400,17 +1400,31 @@ function executeCommandArgs(commandArgs: string[], context: Context): Promise<Ex
   return executeUnresolvedCommand(unresolvedCommand, commandArgs, context);
 }
 
+const MAX_SHEBANG_DEPTH = 16;
+
 async function executeUnresolvedCommand(
   unresolvedCommand: UnresolvedCommand,
   commandArgs: string[],
   context: Context,
+  shebangDepth = 0,
 ): Promise<ExecuteResult> {
   const resolvedCommand = await resolveCommand(unresolvedCommand, context);
   if (resolvedCommand === false) {
     return await context.error(127, `dax: ${unresolvedCommand.name}: command not found`);
   }
+  if (resolvedCommand.kind === "aborted") {
+    return getAbortedResult();
+  }
   if (resolvedCommand.kind === "shebang") {
-    return executeUnresolvedCommand(resolvedCommand.command, [...resolvedCommand.args, ...commandArgs], context);
+    if (shebangDepth >= MAX_SHEBANG_DEPTH) {
+      return await context.error(126, `dax: ${unresolvedCommand.name}: too many levels of shebang recursion`);
+    }
+    return executeUnresolvedCommand(
+      resolvedCommand.command,
+      [...resolvedCommand.args, ...commandArgs],
+      context,
+      shebangDepth + 1,
+    );
   }
   const _assertIsPath: "path" = resolvedCommand.kind;
   return createExecutableCommand(resolvedCommand.path)(context.asCommandContext(commandArgs));
@@ -1459,7 +1473,7 @@ function pipeCommandPipeReaderToWriterSync(
   }
 }
 
-type ResolvedCommand = ResolvedPathCommand | ResolvedShebangCommand | false;
+type ResolvedCommand = ResolvedPathCommand | ResolvedShebangCommand | { kind: "aborted" } | false;
 
 interface ResolvedPathCommand {
   kind: "path";
@@ -1501,6 +1515,12 @@ async function resolveCommand(unresolvedCommand: UnresolvedCommand, context: Con
       return false;
     } else if (result != null) {
       const args = await parseShebangArgs(result, context);
+      if (context.signal.aborted) {
+        return { kind: "aborted" };
+      }
+      if (args.length === 0 || args[0].length === 0) {
+        throw new ShellEvaluateError(`dax: ${unresolvedCommand.name}: invalid shebang`, 126);
+      }
       const name = args.shift()!;
       args.push(commandPath);
       return {
@@ -1801,6 +1821,7 @@ async function evaluateWordPartsInner(wordParts: WordPart[], context: Context, q
                 case "]":
                 case "{":
                 case "}":
+                case globEscapeChar:
                   // escape because it was quoted
                   currentText += `${globEscapeChar}${char}`;
                   break;
@@ -1811,7 +1832,12 @@ async function evaluateWordPartsInner(wordParts: WordPart[], context: Context, q
             }
             break;
           case "text": {
-            const textPartValue = textPart.value
+            // escape literal globEscapeChar (`\` on POSIX, `` ` `` on Windows)
+            // before introducing escapes for `[[]`, `[]]`, `?`, `{`, or `}` so
+            // existing escape chars in unquoted text (e.g. from variable
+            // expansion) don't double-escape and re-enable glob/brace syntax
+            const rawText = textPart.value.replaceAll(globEscapeChar, `${globEscapeChar}${globEscapeChar}`);
+            const textPartValue = rawText
               .replaceAll("[]]", `${globEscapeChar}]`)
               .replaceAll("[[]", `${globEscapeChar}[`);
             for (let i = 0; i < textPartValue.length; i++) {
@@ -1845,18 +1871,9 @@ async function evaluateWordPartsInner(wordParts: WordPart[], context: Context, q
       const shellOptions = context.getShellOptions();
       const isAbsolute = path.isAbsolute(currentText);
 
-      // when globstar is disabled, replace ** with * so it doesn't match
-      // across directory boundaries
-      let patternText = currentText;
-      if (!shellOptions.globstar && currentText.includes("**")) {
-        // repeatedly replace ** with * to handle cases like *** -> ** -> *
-        while (patternText.includes("**")) {
-          patternText = patternText.replace("**", "*");
-        }
-      }
-
-      const pattern = isAbsolute ? patternText : path.join(cwd, patternText);
-      const entries = await Array.fromAsync(expandGlob(pattern, {
+      // pass relative patterns directly with `root: cwd` so glob metacharacters
+      // in `cwd` itself (e.g. `[id]`) are not interpreted as pattern syntax
+      const entries = await Array.fromAsync(expandGlob(currentText, {
         // be the same on all operating systems
         caseInsensitive: true,
         followSymlinks: false,
@@ -1869,8 +1886,9 @@ async function evaluateWordPartsInner(wordParts: WordPart[], context: Context, q
       if (entries.length === 0) {
         if (shellOptions.failglob) {
           // failglob - error when set
+          const displayPattern = isAbsolute ? currentText : path.join(cwd, currentText);
           throw new ShellEvaluateError(
-            `glob: no matches found '${pattern}' (run \`shopt -u failglob\` to pass unmatched glob patterns literally)`,
+            `glob: no matches found '${displayPattern}' (run \`shopt -u failglob\` to pass unmatched glob patterns literally)`,
           );
         } else if (shellOptions.nullglob) {
           // nullglob - return empty array (pattern expands to nothing)

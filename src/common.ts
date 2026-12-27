@@ -198,8 +198,15 @@ export async function getExecutableShebangFromPath(path: string) {
       }
     }
   } catch (err) {
-    if ((err as any)?.code === "ENOENT") {
+    const code = (err as any)?.code;
+    if (code === "ENOENT") {
       return false;
+    }
+    // execute-only binaries (e.g. mode 0111) cannot be opened for reading, so
+    // treat unreadable or directory targets as having no shebang and let OS
+    // execution handle them directly
+    if (code === "EACCES" || code === "EPERM" || code === "EISDIR") {
+      return undefined;
     }
     throw err;
   }
@@ -214,8 +221,15 @@ const decoder = new TextDecoder();
 export async function getExecutableShebang(reader: Reader): Promise<ShebangInfo | undefined> {
   const text = "#!/usr/bin/env ";
   const buffer = new Uint8Array(text.length);
-  const bytesReadCount = await reader.read(buffer);
-  if (bytesReadCount !== text.length || decoder.decode(buffer) !== text) {
+  let offset = 0;
+  while (offset < text.length) {
+    const bytesReadCount = await reader.read(buffer.subarray(offset));
+    if (bytesReadCount == null || bytesReadCount === 0) {
+      return undefined;
+    }
+    offset += bytesReadCount;
+  }
+  if (decoder.decode(buffer) !== text) {
     return undefined;
   }
   const line = (await readFirstLine(reader)).trim();
@@ -251,11 +265,15 @@ async function readFirstLine(reader: Reader) {
     const newlineIndex = currentChunk.indexOf(0x0A);
 
     if (newlineIndex !== -1) {
+      if (collectedChunks.length === 0) {
+        return decoder.decode(currentChunk.subarray(0, newlineIndex));
+      }
       collectedChunks.push(currentChunk.subarray(0, newlineIndex));
       totalLength += newlineIndex;
       break;
     } else {
-      collectedChunks.push(currentChunk);
+      // copy out of the reused chunkBuffer so subsequent reads don't overwrite it
+      collectedChunks.push(currentChunk.slice());
       totalLength += bytesRead;
     }
   }
@@ -266,7 +284,7 @@ async function readFirstLine(reader: Reader) {
     finalBytes.set(chunk, offset);
     offset += chunk.length;
   }
-  return new TextDecoder().decode(finalBytes);
+  return decoder.decode(finalBytes);
 }
 
 export function abortSignalToPromise(signal: AbortSignal) {

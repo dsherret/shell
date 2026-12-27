@@ -282,3 +282,104 @@ Deno.test("expandGlob: escape character makes a glob char literal", async () => 
     assertEquals(await collect(`${escape}[a${escape}].txt`, root), ["[a].txt"]);
   }
 });
+
+Deno.test("expandGlob: trailing `**` and `dir/**` yield entries recursively", async () => {
+  await using tempDir = await createTempDir();
+  const root = tempDir.path.toString();
+  fs.mkdirSync(path.join(root, "a", "b"), { recursive: true });
+  fs.writeFileSync(path.join(root, "top.txt"), "");
+  fs.writeFileSync(path.join(root, "a", "f.txt"), "");
+  fs.writeFileSync(path.join(root, "a", "b", "g.txt"), "");
+
+  assertEquals(await collect("**", root), ["a", "a/b", "a/b/g.txt", "a/f.txt", "top.txt"]);
+  assertEquals(await collect("a/**", root), ["a/b", "a/b/g.txt", "a/f.txt"]);
+
+  const filesOnly: string[] = [];
+  for await (const entry of expandGlob("**", { root, includeDirs: false })) {
+    filesOnly.push(path.relative(root, entry.path).split(path.sep).join("/"));
+  }
+  assertEquals(filesOnly.sort(), ["a/b/g.txt", "a/f.txt", "top.txt"]);
+});
+
+Deno.test("expandGlob: collapses consecutive `**` and deduplicates multiple `**` segments", async () => {
+  await using tempDir = await createTempDir();
+  const root = tempDir.path.toString();
+  fs.mkdirSync(path.join(root, "a", "a"), { recursive: true });
+  fs.writeFileSync(path.join(root, "a", "a", "file.txt"), "");
+
+  const consecutive: string[] = [];
+  for await (const entry of expandGlob("**/**/*.txt", { root })) {
+    consecutive.push(path.relative(root, entry.path).split(path.sep).join("/"));
+  }
+  assertEquals(consecutive, ["a/a/file.txt"]);
+
+  const multi: string[] = [];
+  for await (const entry of expandGlob("**/a/**", { root, includeDirs: false })) {
+    multi.push(path.relative(root, entry.path).split(path.sep).join("/"));
+  }
+  assertEquals(multi, ["a/a/file.txt"]);
+
+  // sibling directories collapsing via `..` must not yield duplicates
+  fs.mkdirSync(path.join(root, "b"));
+  fs.writeFileSync(path.join(root, "top.txt"), "");
+  const dotDot: string[] = [];
+  for await (const entry of expandGlob("*/../*.txt", { root, includeDirs: false })) {
+    dotDot.push(path.relative(root, entry.path).split(path.sep).join("/"));
+  }
+  assertEquals(dotDot, ["top.txt"]);
+});
+
+Deno.test("expandGlob: followSymlinks avoids cycles while traversing diamond symlinks", async () => {
+  if (process.platform === "win32") return;
+  await using tempDir = await createTempDir();
+  const root = tempDir.path.toString();
+  fs.mkdirSync(path.join(root, "a", "b"), { recursive: true });
+  fs.writeFileSync(path.join(root, "a", "b", "file.txt"), "");
+  fs.symlinkSync(path.join(root, "a"), path.join(root, "a", "b", "loop"));
+  fs.symlinkSync(path.join(root, "a", "b"), path.join(root, "link1"));
+  fs.symlinkSync(path.join(root, "a", "b"), path.join(root, "link2"));
+
+  const result: string[] = [];
+  for await (const entry of expandGlob("**/*.txt", { root, followSymlinks: true, includeDirs: false })) {
+    result.push(path.relative(root, entry.path).split(path.sep).join("/"));
+  }
+  assertEquals(result.sort(), ["a/b/file.txt", "link1/file.txt", "link2/file.txt"]);
+
+  const allFiles: string[] = [];
+  for await (const entry of expandGlob("**", { root, followSymlinks: true, includeDirs: false })) {
+    allFiles.push(path.relative(root, entry.path).split(path.sep).join("/"));
+  }
+  assertEquals(allFiles.sort(), ["a/b/file.txt", "link1/file.txt", "link2/file.txt"]);
+});
+
+Deno.test("expandGlob: handles braces, escaped braces, and disables extglobs", async () => {
+  await using tempDir = await createTempDir();
+  const root = tempDir.path.toString();
+  fs.writeFileSync(path.join(root, "a.txt"), "");
+  fs.writeFileSync(path.join(root, "b.txt"), "");
+  fs.writeFileSync(path.join(root, "{a,b}.txt"), "");
+  fs.writeFileSync(path.join(root, "+(a)1.txt"), "");
+  fs.writeFileSync(path.join(root, "aaa1.txt"), "");
+
+  assertEquals(await collect("{a,b}.txt", root), ["a.txt", "b.txt"]);
+  const escape = process.platform === "win32" ? "`" : "\\";
+  assertEquals(await collect(`${escape}{a,b${escape}}.txt`, root), ["{a,b}.txt"]);
+  // extglobs like `+(a)` are literal when extended is disabled
+  assertEquals(await collect("+(a)*.txt", root), ["+(a)1.txt"]);
+});
+
+Deno.test("expandGlob: case-insensitive literal segments match all casings on case-sensitive fs", async () => {
+  if (process.platform === "win32" || process.platform === "darwin") return;
+  await using tempDir = await createTempDir();
+  const root = tempDir.path.toString();
+  fs.mkdirSync(path.join(root, "a"));
+  fs.mkdirSync(path.join(root, "A"));
+  fs.writeFileSync(path.join(root, "a", "x.txt"), "");
+  fs.writeFileSync(path.join(root, "A", "y.txt"), "");
+
+  const result: string[] = [];
+  for await (const entry of expandGlob("a/*.txt", { root, caseInsensitive: true })) {
+    result.push(path.relative(root, entry.path).split(path.sep).join("/"));
+  }
+  assertEquals(result.sort(), ["A/y.txt", "a/x.txt"]);
+});
