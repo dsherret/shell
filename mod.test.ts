@@ -4596,3 +4596,153 @@ Deno.test("setup error in spawn cleans up previously acquired timers, streams, a
     }
   });
 });
+
+Deno.test("pipe sequence supports |& (stdout and stderr) and handles stage rejection cleanly", async () => {
+  const out = await $`deno eval 'console.log("out"); console.error("err");' |& cat`.env("NO_COLOR", "1").text();
+  assertStringIncludes(out, "out");
+  assertStringIncludes(out, "err");
+
+  await assertRejects(() => $`(echo 1 &) | cat`.text(), Error, "Async commands are not supported");
+  // sibling stage must be aborted and reaped rather than leaking its timer
+  await assertRejects(() => $`sleep 60 | (echo 1 &)`.text(), Error, "Async commands are not supported");
+});
+
+Deno.test("negated pipeline does not invert exit or abort results", async () => {
+  assertEquals(await $`! exit 0`.code(), 0);
+  assertEquals(await $`! exit 5`.code(), 5);
+  assertEquals(await $`! sleep 60`.timeout("50ms").code(), 124);
+  assertEquals(await $`! (sleep 60)`.timeout("50ms").code(), 124);
+  assertEquals(await $`! sleep 60 | cat`.timeout("50ms").code(), 124);
+  assertEquals(await $`! deno eval 'setTimeout(() => {}, 60000)'`.timeout("200ms").code(), 124);
+});
+
+Deno.test("aborted command substitution aborts simple command, shell var, and redirect", async () => {
+  assertEquals(await $`echo $(sleep 60)`.timeout("50ms").code(), 124);
+  assertEquals(await $`X=$(sleep 60)`.timeout("50ms").code(), 124);
+  await withTempDir(async (tempDir) => {
+    assertEquals(await $`echo hi > "$(sleep 60)out.txt"`.cwd(tempDir).timeout("50ms").code(), 124);
+    assertEquals(tempDir.join("out.txt").existsSync(), false);
+  });
+});
+
+Deno.test("fd duplication redirects do not close parent redirect streams", async () => {
+  await withTempDir(async (tempDir) => {
+    await $`(echo a 2>&1; echo b) > out.txt`.cwd(tempDir);
+    assertEquals(tempDir.join("out.txt").readTextSync(), "a\nb\n");
+
+    tempDir.join("in.txt").writeSync("hello");
+    // echo does not consume stdin, so cat must still read from the open parent fd
+    const text = await $`(echo a <&0; cat) < in.txt`.cwd(tempDir).text();
+    assertEquals(text, "a\nhello");
+  });
+});
+
+Deno.test("input redirect validates fd and supports /dev/null", async () => {
+  await withTempDir(async (tempDir) => {
+    tempDir.join("in.txt").writeSync("hi");
+    assertEquals(await $`cat 0< in.txt`.cwd(tempDir).text(), "hi");
+
+    const bad = await $`cat 2< in.txt`.cwd(tempDir).stderr("piped").noThrow();
+    assertEquals(bad.code, 1);
+    assertStringIncludes(bad.stderr, "only redirecting to stdin (0) is supported");
+
+    assertEquals(await $`cat < /dev/null`.text(), "");
+  });
+});
+
+Deno.test("command substitution does not leak shell option changes to parent", async () => {
+  // set -e inside $(...) must not enable errexit in the enclosing single-line list
+  assertEquals(await $`echo $(set -e; echo hi); false; echo after`.text(), "hi\nafter");
+  // shopt -s failglob inside $(...) must not leak to the parent
+  assertEquals(
+    await $`echo $(shopt -s failglob; echo hi); echo *.definitely_nonexistent`.text(),
+    "hi\n*.definitely_nonexistent",
+  );
+});
+
+Deno.test("$? tracks last exit status without leaking to env", async () => {
+  assertEquals(await $`echo $?`.text(), "0");
+  assertEquals(await $`false; echo $?`.text(), "1");
+  assertEquals(await $`(exit 42); echo $?`.text(), "42");
+  assertEquals(await $`false || echo $?`.text(), "1");
+  assertEquals(await $`! false; echo $?`.text(), "0");
+  const envResult = await $`false; printenv ?`.noThrow().stdout("piped");
+  assertEquals(envResult.code, 1);
+});
+
+Deno.test("quoted variables preserve whitespace, tilde stays literal, and unquoted whitespace splits words", async () => {
+  const argsScript = "console.log(JSON.stringify(Deno.args))";
+  // quoted variable preserves leading, trailing, repeated spaces, tabs, and newlines
+  assertEquals(
+    await $`deno eval ${argsScript} "$X"`.env("X", "  a   b  ").text(),
+    '["  a   b  "]',
+  );
+  assertEquals(
+    await $`deno eval ${argsScript} "x$X-y"`.env("X", " a ").text(),
+    '["x a -y"]',
+  );
+  assertEquals(
+    await $`deno eval ${argsScript} "$X"`.env("X", "\tfoo\n").text(),
+    '["\\tfoo\\n"]',
+  );
+
+  // tilde with spaces or glob metacharacters is neither split nor glob-expanded
+  const homeVar = process.platform === "win32" ? "USERPROFILE" : "HOME";
+  assertEquals(
+    await $`deno eval ${argsScript} ~/foo`.env(homeVar, "/Users/John Doe*").failglob().text(),
+    '["/Users/John Doe*/foo"]',
+  );
+
+  // unquoted variable leading/trailing whitespace splits adjacent text into separate words
+  assertEquals(
+    await $`deno eval ${argsScript} a$X`.env("X", " b").text(),
+    '["a","b"]',
+  );
+  assertEquals(
+    await $`deno eval ${argsScript} $X/c`.env("X", "b ").text(),
+    '["b","/c"]',
+  );
+});
+
+Deno.test("prototype property names do not collide with commands or variables", async () => {
+  assertEquals(await $`echo "[$toString][$constructor][$valueOf]"`.text(), "[][][]");
+  const res = await $`toString`.noThrow().stderr("piped");
+  assertEquals(res.code, 127);
+  assertStringIncludes(res.stderr, "toString: command not found");
+});
+
+Deno.test("exportEnv does not double-apply cd changes in boolean lists and applies env deletions", async () => {
+  const originalDir = process.cwd();
+  const originalPwd = process.env.PWD;
+  process.env.SHELL_PR3_UNSET_TEST = "present";
+  try {
+    await withTempDir(async (tempDir) => {
+      tempDir.join("sub").mkdirSync();
+      // if cd changes were replayed at the end of the boolean list, cd sub would fail with ENOENT after rm
+      await $`cd sub && cd .. && rm -rf sub`.cwd(tempDir).exportEnv();
+      assertEquals(process.cwd(), tempDir.realPathSync().toString());
+    });
+    await $`echo ok`.env("SHELL_PR3_UNSET_TEST", undefined).exportEnv();
+    assertEquals(process.env.SHELL_PR3_UNSET_TEST, undefined);
+  } finally {
+    delete process.env.SHELL_PR3_UNSET_TEST;
+    process.chdir(originalDir);
+    if (originalPwd === undefined) {
+      delete process.env.PWD;
+    } else {
+      process.env.PWD = originalPwd;
+    }
+  }
+});
+
+Deno.test("cd updates PWD in exported env vars for child processes", async () => {
+  const srcDir = path.resolve("./src");
+  const out = await $`cd src && printenv PWD`.env("PWD", process.cwd()).text();
+  assertEquals(out, srcDir);
+});
+
+Deno.test("trailing comment line does not trigger multi-line errexit", async () => {
+  const out = await $`false; echo still-runs
+# trailing comment`.text();
+  assertEquals(out, "still-runs");
+});

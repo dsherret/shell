@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { RealEnvironment, which, type WhichOptions } from "which";
-import type { KillSignal } from "./command.ts";
+import { KillController, type KillSignal } from "./command.ts";
 import type { CommandContext, CommandHandler, CommandPipeReader } from "./commandHandler.ts";
 import { createExecutableCommand } from "./commands/executable.ts";
 import { errorToString, getExecutableShebangFromPath, getRealEnvVars, isWindows, type ShebangInfo } from "./common.ts";
@@ -62,10 +62,13 @@ export interface Pipeline {
 
 export type PipelineInner = Command | PipeSequence;
 
-export interface Command {
-  kind: "command";
+export interface CommandNode {
   inner: CommandInner;
   redirect: Redirect | undefined;
+}
+
+export interface Command extends CommandNode {
+  kind: "command";
 }
 
 export type CommandInner = SimpleCommand | Subshell;
@@ -127,12 +130,12 @@ export interface Subshell extends SequentialList {
 
 export interface PipeSequence {
   kind: "pipeSequence";
-  current: Command;
+  current: CommandNode;
   op: PipeSequenceOp;
   next: PipelineInner;
 }
 
-export type PipeSequenceOp = "stdout" | "stdoutstderr";
+export type PipeSequenceOp = "stdout" | "stdoutStderr";
 
 export type RedirectFd = RedirectFdFd | RedirectFdStdoutStderr;
 
@@ -194,6 +197,9 @@ interface Env {
 class RealEnv implements Env {
   setCwd(cwd: string) {
     process.chdir(cwd);
+    if (process.env.PWD !== undefined) {
+      process.env.PWD = cwd;
+    }
   }
 
   getCwd() {
@@ -209,7 +215,8 @@ class RealEnv implements Env {
   }
 
   getEnvVar(key: string) {
-    return process.env[key];
+    const val = process.env[key];
+    return typeof val === "string" ? val : undefined;
   }
 
   getEnvVars() {
@@ -226,14 +233,18 @@ interface ShellEnvOpts {
   env: {
     [key: string]: string;
   };
+  unsetEnvVars?: string[];
 }
 
 class ShellEnv implements Env {
   #cwd: string | undefined;
-  #envVars: Record<string, string> = {};
+  #envVars: Record<string, string> = Object.create(null);
 
   setCwd(cwd: string) {
     this.#cwd = cwd;
+    if (Object.hasOwn(this.#envVars, "PWD")) {
+      this.#envVars["PWD"] = cwd;
+    }
   }
 
   getCwd(): string {
@@ -258,7 +269,7 @@ class ShellEnv implements Env {
     if (isWindows) {
       key = key.toUpperCase();
     }
-    return this.#envVars[key];
+    return Object.hasOwn(this.#envVars, key) ? this.#envVars[key] : undefined;
   }
 
   getEnvVars() {
@@ -306,9 +317,19 @@ class RealEnvWriteOnly implements Env {
 }
 
 function initializeEnv(env: Env, opts: ShellEnvOpts) {
+  // set cwd before mutating env vars so an invalid cwd fails without partially
+  // updating process.env under exportEnv()
   env.setCwd(opts.cwd);
   for (const [key, value] of Object.entries(opts.env)) {
     env.setEnvVar(key, value);
+  }
+  if (opts.unsetEnvVars != null) {
+    for (const key of opts.unsetEnvVars) {
+      env.setEnvVar(key, undefined);
+    }
+  }
+  if (env.getEnvVar("PWD") != null) {
+    env.setEnvVar("PWD", opts.cwd);
   }
 }
 
@@ -365,6 +386,7 @@ interface ContextOptions {
   env: Env;
   shellVars: Record<string, string>;
   shellOptions: ShellOptionsState;
+  lastExitCode?: number;
   static: StaticContextState;
 }
 
@@ -424,6 +446,7 @@ export class Context {
   #env: Env;
   #shellVars: Record<string, string>;
   #shellOptions: ShellOptionsState;
+  #lastExitCode: number;
   #static: StaticContextState;
 
   constructor(opts: ContextOptions) {
@@ -431,13 +454,18 @@ export class Context {
     this.stdout = opts.stdout;
     this.stderr = opts.stderr;
     this.#env = opts.env;
-    this.#shellVars = opts.shellVars;
+    this.#shellVars = Object.assign(Object.create(null), opts.shellVars);
     this.#shellOptions = opts.shellOptions;
+    this.#lastExitCode = opts.lastExitCode ?? 0;
     this.#static = opts.static;
   }
 
   get signal() {
     return this.#static.signal;
+  }
+
+  setLastExitCode(code: number) {
+    this.#lastExitCode = code;
   }
 
   applyChanges(changes: EnvChange[] | undefined) {
@@ -506,17 +534,20 @@ export class Context {
   }
 
   getVar(key: string): string | undefined {
+    if (key === "?") {
+      return String(this.#lastExitCode);
+    }
     if (isWindows) {
       key = key.toUpperCase();
     }
     if (key === "PWD") {
       return this.#env.getCwd();
     }
-    return this.#env.getEnvVar(key) ?? this.#shellVars[key];
+    return this.#env.getEnvVar(key) ?? (Object.hasOwn(this.#shellVars, key) ? this.#shellVars[key] : undefined);
   }
 
   getCommand(command: string) {
-    return this.#static.commands[command] ?? null;
+    return Object.hasOwn(this.#static.commands, command) ? this.#static.commands[command] : null;
   }
 
   getShellOptions(): ShellOptionsState {
@@ -601,15 +632,16 @@ export class Context {
     }
   }
 
-  withInner(opts: Partial<Pick<ContextOptions, "stdout" | "stderr" | "stdin">>) {
+  withInner(opts: Partial<Pick<ContextOptions, "stdout" | "stderr" | "stdin">> & { signal?: KillSignal }) {
     return new Context({
       stdin: opts.stdin ?? this.stdin,
       stdout: opts.stdout ?? this.stdout,
       stderr: opts.stderr ?? this.stderr,
       env: this.#env.clone(),
-      shellVars: { ...this.#shellVars },
-      shellOptions: this.#shellOptions,
-      static: this.#static,
+      shellVars: this.#shellVars,
+      shellOptions: { ...this.#shellOptions },
+      lastExitCode: this.#lastExitCode,
+      static: opts.signal != null ? { ...this.#static, signal: opts.signal } : this.#static,
     });
   }
 
@@ -619,11 +651,12 @@ export class Context {
       stdout: this.stdout,
       stderr: this.stderr,
       env: this.#env.clone(),
-      shellVars: { ...this.#shellVars },
+      shellVars: this.#shellVars,
       // copy so option changes (ex. `set -e`) in the clone don't mutate the
       // parent's options by reference; option changes still propagate to the
       // parent through the returned `changes` where that is intended
       shellOptions: { ...this.#shellOptions },
+      lastExitCode: this.#lastExitCode,
       static: this.#static,
     });
   }
@@ -693,7 +726,7 @@ export function replaceCommandRefSentinels(list: SequentialList): void {
     }
   }
 
-  function visitCommand(command: Command) {
+  function visitCommand(command: CommandNode) {
     if (command.redirect != null && command.redirect.ioFile.kind === "word") {
       visitWord(command.redirect.ioFile.value);
     }
@@ -768,6 +801,7 @@ export interface SpawnOpts {
   stdout: ShellPipeWriter;
   stderr: ShellPipeWriter;
   env: Record<string, string>;
+  unsetEnvVars?: string[];
   commands: Record<string, CommandHandler>;
   cwd: string;
   exportEnv: boolean;
@@ -793,7 +827,15 @@ function getDefaultShellOptions(list: SequentialList): ShellOptionsState {
 }
 
 function isMultiLine(list: SequentialList): boolean {
-  return list.items.some((item) => item.endsLine);
+  // only items before the final one can have another line after them; a
+  // trailing newline followed by a comment sets `endsLine` on the last item
+  // of an otherwise single-line script
+  for (let i = 0; i < list.items.length - 1; i++) {
+    if (list.items[i].endsLine) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function spawn(list: SequentialList, opts: SpawnOpts) {
@@ -837,6 +879,7 @@ async function executeSequentialList(list: SequentialList, context: Context): Pr
           finalChanges.push(...result.changes);
         }
         finalExitCode = result.code;
+        context.setLastExitCode(finalExitCode);
         break;
       case "exit":
         return result;
@@ -876,6 +919,12 @@ function executePipeline(pipeline: Pipeline, context: Context): Promise<ExecuteR
   const output = executePipelineInner(pipeline.inner, context);
   if (pipeline.negated) {
     return Promise.resolve(output).then((result) => {
+      if (result.kind === "exit") {
+        return result;
+      }
+      if (context.signal.aborted) {
+        return getAbortedResult();
+      }
       return {
         ...result,
         code: result.code === 0 ? 1 : 0,
@@ -886,11 +935,12 @@ function executePipeline(pipeline: Pipeline, context: Context): Promise<ExecuteR
 }
 
 async function executeBooleanList(list: BooleanList, context: Context): Promise<ExecuteResult> {
-  const changes = [];
-  // handle first result
+  // apply each step's changes directly to `context` once in execution order
+  // (rather than also returning them to be replayed by the outer sequential
+  // list, which would double-apply `cd` / `export` under `exportEnv()`)
   const firstResult = await executeSequence(
     list.current,
-    context.clone(),
+    context,
   );
   let exitCode = 0;
   switch (firstResult.kind) {
@@ -899,9 +949,9 @@ async function executeBooleanList(list: BooleanList, context: Context): Promise<
     case undefined:
       if (firstResult.changes) {
         context.applyChanges(firstResult.changes);
-        changes.push(...firstResult.changes);
       }
       exitCode = firstResult.code;
+      context.setLastExitCode(exitCode);
       break;
     default: {
       const _assertNever: never = firstResult;
@@ -911,26 +961,21 @@ async function executeBooleanList(list: BooleanList, context: Context): Promise<
 
   const next = findNextSequence(list, exitCode);
   if (next == null) {
-    return {
-      code: exitCode,
-      changes,
-    };
+    return { code: exitCode };
   } else {
     const nextResult = await executeSequence(
       next,
-      context.clone(),
+      context,
     );
     switch (nextResult.kind) {
       case "exit":
         return nextResult;
       case undefined:
         if (nextResult.changes) {
-          changes.push(...nextResult.changes);
+          context.applyChanges(nextResult.changes);
         }
-        return {
-          code: nextResult.code,
-          changes,
-        };
+        context.setLastExitCode(nextResult.code);
+        return { code: nextResult.code };
       default: {
         const _assertNever: never = nextResult;
         throw new Error("Not Implemented");
@@ -975,6 +1020,9 @@ async function executeShellVar(sequence: ShellVar, context: Context): Promise<Ex
       throw err;
     }
   }
+  if (context.signal.aborted) {
+    return getAbortedResult();
+  }
   return {
     code: 0,
     changes: [{
@@ -998,41 +1046,41 @@ function executePipelineInner(inner: PipelineInner, context: Context): Promise<E
   }
 }
 
-async function executeCommand(command: Command, context: Context): Promise<ExecuteResult> {
+async function executeCommand(command: CommandNode, parentContext: Context): Promise<ExecuteResult> {
   if (command.redirect != null) {
     let redirectResult: ResolvedRedirectPipe | ExecuteResult;
     try {
-      redirectResult = await resolveRedirectPipe(command.redirect, context);
+      redirectResult = await resolveRedirectPipe(command.redirect, parentContext);
     } catch (err) {
       if (err instanceof ShellEvaluateError) {
-        return context.error(err.code, err.message);
+        return parentContext.error(err.code, err.message);
       } else {
         throw err;
       }
     }
-    let redirectPipe: Reader | PipeWriter;
+    let context: Context;
+    let ownedRedirectPipe: Reader | PipeWriter | undefined;
     if (redirectResult.kind === "input") {
-      const { pipe } = redirectResult;
-      context = context.withInner({
+      const { pipe, owned } = redirectResult;
+      context = parentContext.withInner({
         stdin: pipe,
       });
-      redirectPipe = pipe;
+      if (owned) ownedRedirectPipe = pipe;
     } else if (redirectResult.kind === "output") {
-      const { pipe, toFd } = redirectResult;
+      const { pipe, toFd, owned } = redirectResult;
       const writer = new ShellPipeWriter("piped", pipe);
-      redirectPipe = pipe;
+      if (owned) ownedRedirectPipe = pipe;
       if (toFd === 1) {
-        context = context.withInner({
+        context = parentContext.withInner({
           stdout: writer,
         });
       } else if (toFd === 2) {
-        context = context.withInner({
+        context = parentContext.withInner({
           stderr: writer,
         });
       } else if (toFd === "&") {
-        context = context.withInner({
+        context = parentContext.withInner({
           stdout: writer,
-        }).withInner({
           stderr: writer,
         });
       } else {
@@ -1049,24 +1097,28 @@ async function executeCommand(command: Command, context: Context): Promise<Execu
       // the pipe must still be disposed when the command didn't complete
       // normally, otherwise anything it owns (ex. an interpolated command's
       // subprocess) is left running
-      await disposeRedirectPipe(redirectPipe).catch(() => {
-        // ignore, the original error is more useful
-      });
+      if (ownedRedirectPipe != null) {
+        await disposeRedirectPipe(ownedRedirectPipe).catch(() => {
+          // ignore, the original error is more useful
+        });
+      }
       throw err;
     }
-    try {
-      await disposeRedirectPipe(redirectPipe);
-    } catch (err) {
-      if (result.code === 0) {
-        if (err instanceof ShellEvaluateError) {
-          return context.error(err.code, err.message);
+    if (ownedRedirectPipe != null) {
+      try {
+        await disposeRedirectPipe(ownedRedirectPipe);
+      } catch (err) {
+        if (result.code === 0) {
+          if (err instanceof ShellEvaluateError) {
+            return parentContext.error(err.code, err.message);
+          }
+          return parentContext.error(`failed disposing redirected pipe. ${errorToString(err)}`);
         }
-        return context.error(`failed disposing redirected pipe. ${errorToString(err)}`);
       }
     }
     return result;
   } else {
-    return executeCommandInner(command.inner, context);
+    return executeCommandInner(command.inner, parentContext);
   }
 }
 
@@ -1082,11 +1134,13 @@ type ResolvedRedirectPipe = ResolvedRedirectPipeInput | ResolvedRedirectPipeOutp
 interface ResolvedRedirectPipeInput {
   kind: "input";
   pipe: Reader;
+  owned: boolean;
 }
 interface ResolvedRedirectPipeOutput {
   kind: "output";
   pipe: PipeWriter;
   toFd: 1 | 2 | "&";
+  owned: boolean;
 }
 
 async function resolveRedirectPipe(
@@ -1097,9 +1151,18 @@ async function resolveRedirectPipe(
     return context.error(`failed opening file for redirect (${outputPath}). ${errorToString(err)}`);
   }
 
-  const toFd = resolveRedirectToFd(redirect, context);
-  if (typeof toFd !== "number" && toFd !== "&") {
-    return toFd;
+  let toFd: 1 | 2 | "&" | undefined;
+  if (redirect.op.kind === "input") {
+    const maybeFd = redirect.maybeFd;
+    if (maybeFd != null && (maybeFd.kind !== "fd" || maybeFd.fd !== 0)) {
+      return context.error(`only redirecting to stdin (0) is supported`);
+    }
+  } else {
+    const resolved = resolveRedirectToFd(redirect, context);
+    if (typeof resolved !== "number" && resolved !== "&") {
+      return resolved;
+    }
+    toFd = resolved;
   }
   const { ioFile } = redirect;
   if (ioFile.kind === "fd") {
@@ -1109,6 +1172,7 @@ async function resolveRedirectPipe(
           return {
             kind: "input",
             pipe: getStdinReader(context.stdin),
+            owned: false,
           };
         } else if (ioFile.value === 1 || ioFile.value === 2) {
           return context.error(`redirecting stdout or stderr to a command input is not supported`);
@@ -1120,6 +1184,7 @@ async function resolveRedirectPipe(
             return {
               kind: "input",
               pipe,
+              owned: true,
             };
           }
         }
@@ -1131,13 +1196,15 @@ async function resolveRedirectPipe(
           return {
             kind: "output",
             pipe: context.stdout.inner,
-            toFd,
+            toFd: toFd!,
+            owned: false,
           };
         } else if (ioFile.value === 2) {
           return {
             kind: "output",
             pipe: context.stderr.inner,
-            toFd,
+            toFd: toFd!,
+            owned: false,
           };
         } else {
           const pipe = context.getFdWriter(ioFile.value);
@@ -1147,7 +1214,8 @@ async function resolveRedirectPipe(
             return {
               kind: "output",
               pipe,
-              toFd,
+              toFd: toFd!,
+              owned: true,
             };
           }
         }
@@ -1159,6 +1227,9 @@ async function resolveRedirectPipe(
     }
   } else if (ioFile.kind === "word") {
     const words = await evaluateWordParts(ioFile.value, context);
+    if (context.signal.aborted) {
+      return getAbortedResult();
+    }
     // edge case that's not supported
     if (words.length === 0) {
       return context.error("redirect path must be 1 argument, but found 0");
@@ -1171,6 +1242,13 @@ async function resolveRedirectPipe(
 
     switch (redirect.op.kind) {
       case "input": {
+        if (words[0] === "/dev/null") {
+          return {
+            kind: "input",
+            pipe: new NullPipeReader(),
+            owned: false,
+          };
+        }
         const outputPath = path.isAbsolute(words[0]) ? words[0] : path.join(context.getCwd(), words[0]);
         try {
           const file = await open(outputPath, {
@@ -1179,6 +1257,7 @@ async function resolveRedirectPipe(
           return {
             kind: "input",
             pipe: file,
+            owned: true,
           };
         } catch (err) {
           return handleFileOpenError(outputPath, err);
@@ -1189,7 +1268,8 @@ async function resolveRedirectPipe(
           return {
             kind: "output",
             pipe: new NullPipeWriter(),
-            toFd: toFd,
+            toFd: toFd!,
+            owned: false,
           };
         }
         const outputPath = path.isAbsolute(words[0]) ? words[0] : path.join(context.getCwd(), words[0]);
@@ -1203,7 +1283,8 @@ async function resolveRedirectPipe(
           return {
             kind: "output",
             pipe: file,
-            toFd: toFd,
+            toFd: toFd!,
+            owned: true,
           };
         } catch (err) {
           return handleFileOpenError(outputPath, err);
@@ -1274,6 +1355,9 @@ async function executeSimpleCommand(command: SimpleCommand, parentContext: Conte
       assignments.push({ name: envVar.name, value });
     }
     const commandArgs = await evaluateArgs(command.args, context);
+    if (context.signal.aborted) {
+      return getAbortedResult();
+    }
     if (commandArgs.length === 0) {
       // the command word expanded to nothing (ex. `FOO=1 $(true)`), so per POSIX
       // the assignments affect the current execution environment exactly as a
@@ -1480,51 +1564,94 @@ export async function whichFromContext(commandName: string, context: {
 }
 
 async function executePipeSequence(sequence: PipeSequence, context: Context): Promise<ExecuteResult> {
-  const waitTasks: Promise<ExecuteResult>[] = [];
-  let lastOutput = context.stdin;
+  // collect and validate all stages before spawning any command so an invalid
+  // operator later in the pipeline doesn't orphan already-started stages
+  const stages: { command: CommandNode; op: PipeSequenceOp | undefined }[] = [];
   let nextInner: PipelineInner | undefined = sequence;
   while (nextInner != null) {
-    let innerCommand: Command;
     switch (nextInner.kind) {
       case "pipeSequence":
-        switch (nextInner.op) {
-          case "stdout": {
-            innerCommand = nextInner.current;
-            break;
-          }
-          case "stdoutstderr": {
-            return context.error(`piping to both stdout and stderr is not implemented (ex. |&)`);
-          }
-          default: {
-            const _assertNever: never = nextInner.op;
-            return context.error(`not implemented pipe sequence op: ${nextInner.op}`);
-          }
+        if (nextInner.op !== "stdout" && nextInner.op !== "stdoutStderr") {
+          const _assertNever: never = nextInner.op;
+          return context.error(`not implemented pipe sequence op: ${nextInner.op}`);
         }
+        stages.push({ command: nextInner.current, op: nextInner.op });
         nextInner = nextInner.next;
         break;
       case "command":
-        innerCommand = nextInner;
+        stages.push({ command: nextInner, op: undefined });
         nextInner = undefined;
         break;
     }
+  }
 
+  const pipeController = new KillController();
+  const signalLink = context.signal.linkChild(pipeController.signal);
+  if (context.signal.aborted) {
+    pipeController.kill();
+  }
+
+  const waitTasks: Promise<ExecuteResult>[] = [];
+  let lastOutput = context.stdin;
+  for (const stage of stages) {
     const buffer = new PipeSequencePipe();
-    const newContext = context.withInner({
-      stdout: new ShellPipeWriter("piped", buffer),
-      stdin: lastOutput,
-    });
-    const commandPromise = executeCommand(innerCommand, newContext);
+    const pipeWriter = new ShellPipeWriter("piped", buffer);
+    const newContext = stage.op === "stdoutStderr"
+      ? context.withInner({
+        stdout: pipeWriter,
+        stderr: pipeWriter,
+        stdin: lastOutput,
+        signal: pipeController.signal,
+      })
+      : context.withInner({
+        stdout: pipeWriter,
+        stdin: lastOutput,
+        signal: pipeController.signal,
+      });
+    // if one stage rejects, kill sibling stages so they don't keep running or
+    // leak timers/processes while we wait for everything to settle
+    const commandPromise = executeCommand(stage.command, newContext)
+      .catch((err) => {
+        pipeController.kill();
+        throw err;
+      })
+      .finally(() => {
+        buffer.close();
+      });
     waitTasks.push(commandPromise);
-    commandPromise.finally(() => {
-      buffer.close();
-    });
     lastOutput = buffer;
   }
   waitTasks.push(
-    pipeCommandPipeReaderToWriterSync(lastOutput, context.stdout, context.signal)
-      .then(() => ({ code: 0 })),
+    pipeCommandPipeReaderToWriterSync(lastOutput, context.stdout, pipeController.signal)
+      .then(() => ({ code: 0 }))
+      .catch((err) => {
+        pipeController.kill();
+        throw err;
+      }),
   );
-  const results = await Promise.all(waitTasks);
+
+  let results: ExecuteResult[];
+  try {
+    const settled = await Promise.allSettled(waitTasks);
+    results = [];
+    let firstError: unknown;
+    let hasError = false;
+    for (const outcome of settled) {
+      if (outcome.status === "rejected") {
+        if (!hasError) {
+          hasError = true;
+          firstError = outcome.reason;
+        }
+      } else {
+        results.push(outcome.value);
+      }
+    }
+    if (hasError) {
+      throw firstError;
+    }
+  } finally {
+    signalLink.unsubscribe();
+  }
 
   // determine exit code based on pipefail option
   const shellOptions = context.getShellOptions();
@@ -1789,8 +1916,13 @@ async function evaluateWordPartsInner(wordParts: WordPart[], context: Context, q
         if (homeDirEnv == null) {
           throw new Error(`Failed resolving home directory for tilde expansion ('${envVarName}' env var not set).`);
         }
-        evaluationResult = homeDirEnv;
-        break;
+        // treat expanded home dir as literal (no word-splitting on spaces like
+        // Windows `USERPROFILE` and no glob expansion on metacharacters)
+        currentText.push({
+          kind: "quoted",
+          value: homeDirEnv,
+        });
+        continue;
       }
       case "command":
         evaluationResult = await evaluateCommandSubstitution(stringPart.value, context);
@@ -1804,33 +1936,39 @@ async function evaluateWordPartsInner(wordParts: WordPart[], context: Context, q
     }
 
     if (evaluationResult != null) {
-      const parts: TextPart[] = evaluationResult.split(" ")
-        .map((t) => ({
-          kind: "text" as const,
-          value: t.trim(),
-        }))
-        .filter((t) => t.value.length > 0);
-      if (parts.length > 0) {
-        // append the first part to the current text
-        currentText.push(...parts.splice(0, 1));
-
-        if (parts.length > 0) {
-          // store the current text
-          result.push(...await evaluateWordText(currentText, quoted));
-
-          // store all the parts except the last one
-          for (const part of parts.splice(0, parts.length - 1)) {
-            result.push(
-              ...await evaluateWordText(
-                [part],
-                quoted,
-              ),
-            );
+      if (quoted) {
+        currentText.push({
+          kind: "quoted",
+          value: evaluationResult,
+        });
+      } else {
+        const trimmed = evaluationResult.trim();
+        if (trimmed.length === 0) {
+          // whitespace-only expansion still separates adjacent text parts
+          if (evaluationResult.length > 0 && currentText.length > 0) {
+            result.push(...await evaluateWordText(currentText, quoted));
+            currentText = [];
           }
-
-          // use the last part as the current text so it maybe
-          // gets appended to in the future
-          currentText = parts;
+        } else {
+          const startsWithWhitespace = /^\s/.test(evaluationResult);
+          const endsWithWhitespace = /\s$/.test(evaluationResult);
+          if (startsWithWhitespace && currentText.length > 0) {
+            result.push(...await evaluateWordText(currentText, quoted));
+            currentText = [];
+          }
+          const tokens = trimmed.split(/\s+/);
+          currentText.push({ kind: "text", value: tokens[0] });
+          if (tokens.length > 1) {
+            result.push(...await evaluateWordText(currentText, quoted));
+            for (let i = 1; i < tokens.length - 1; i++) {
+              result.push(...await evaluateWordText([{ kind: "text", value: tokens[i] }], quoted));
+            }
+            currentText = [{ kind: "text", value: tokens[tokens.length - 1] }];
+          }
+          if (endsWithWhitespace) {
+            result.push(...await evaluateWordText(currentText, quoted));
+            currentText = [];
+          }
         }
       }
     }
