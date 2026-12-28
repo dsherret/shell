@@ -36,6 +36,8 @@ export interface OpenOptions {
 export class FsFile {
   #fd: number;
   #closed = false;
+  #pendingReads = 0;
+  #fdClosed = false;
 
   /** Wraps an existing open file descriptor. */
   constructor(fd: number) {
@@ -51,11 +53,24 @@ export class FsFile {
     if (p.length === 0) {
       return Promise.resolve(0);
     }
+    this.#pendingReads++;
     return new Promise((resolve, reject) => {
-      fs.read(this.#fd, p, 0, p.length, null, (err, bytesRead) => {
-        if (err) reject(err);
-        else resolve(bytesRead === 0 ? null : bytesRead);
-      });
+      try {
+        fs.read(this.#fd, p, 0, p.length, null, (err, bytesRead) => {
+          this.#pendingReads--;
+          if (this.#closed && this.#pendingReads === 0) {
+            this.#closeFd();
+          }
+          if (err) reject(err);
+          else resolve(bytesRead === 0 ? null : bytesRead);
+        });
+      } catch (err) {
+        this.#pendingReads--;
+        if (this.#closed && this.#pendingReads === 0) {
+          this.#closeFd();
+        }
+        reject(err);
+      }
     });
   }
 
@@ -92,10 +107,10 @@ export class FsFile {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    try {
-      fs.closeSync(this.#fd);
-    } catch {
-      // ignore
+    // defer closing the kernel fd if an async fs.read is still on the
+    // threadpool so we don't close/recycle the fd underneath an in-flight read
+    if (this.#pendingReads === 0) {
+      this.#closeFd();
     }
   }
 
@@ -112,6 +127,16 @@ export class FsFile {
   /** Closes the file when used with `using` declarations. */
   [Symbol.dispose](): void {
     this.close();
+  }
+
+  #closeFd(): void {
+    if (this.#fdClosed) return;
+    this.#fdClosed = true;
+    try {
+      fs.closeSync(this.#fd);
+    } catch {
+      // ignore
+    }
   }
 }
 

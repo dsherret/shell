@@ -80,19 +80,20 @@ export function createExecutableCommand(
           return;
         }
 
-        const maybePromise = context.stderr.writeLine(`stdin pipe broken. ${errorToString(err)}`);
-        if (maybePromise != null) {
-          await maybePromise;
-        }
         stdinError = err;
+        try {
+          const maybePromise = context.stderr.writeLine(`stdin pipe broken. ${errorToString(err)}`);
+          if (maybePromise != null) {
+            await maybePromise;
+          }
+        } catch {
+          // ignore if stderr is already closed or broken
+        }
         // kill the sub process
         try {
           p.kill("SIGKILL");
-        } catch (err) {
-          const code = (err as any)?.code;
-          if (code !== "EACCES" && code !== "EPERM" && code !== "ENOENT") {
-            throw err;
-          }
+        } catch {
+          // ignore if the process already exited or cannot be signaled
         }
       });
     try {
@@ -158,9 +159,6 @@ async function writeStdin(stdin: CommandPipeReader, p: SpawnedChildProcess, sign
 }
 
 async function readStdOutOrErr(readable: ReadableStream<Uint8Array>, writer: CommandPipeWriter) {
-  if (typeof writer === "string") {
-    return;
-  }
   // don't abort... ensure all of stdout/stderr is read in case the process
   // exits before this finishes
   await pipeReadableToWriterSync(readable, writer, neverAbortedSignal);
@@ -177,7 +175,7 @@ function getStdioStringValue(value: ShellPipeReaderKind | ShellPipeWriterKind) {
 }
 
 function checkMapCwdNotExistsError(cwd: string, err: unknown) {
-  if ((err as any).code === "ENOENT" && !fs.existsSync(cwd)) {
+  if ((err as any)?.code === "ENOENT" && !fs.existsSync(cwd)) {
     throw new Error(`Failed to launch command because the cwd does not exist (${cwd}).`, {
       cause: err,
     });
