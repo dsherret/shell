@@ -11,6 +11,14 @@ Deno.test("pwd: parseArgs", () => {
     parseArgs(["-L"]),
     { logical: true },
   );
+  assertEquals(
+    parseArgs(["-L", "-P"]),
+    { logical: false },
+  );
+  assertEquals(
+    parseArgs(["-P", "-L"]),
+    { logical: true },
+  );
   assert(parseArgs(["test"]));
   assertThrows(
     () => parseArgs(["--flag"]),

@@ -3,17 +3,8 @@ import { errorToString, isWindows } from "../common.ts";
 import type { ExecuteResult } from "../result.ts";
 
 export function printEnvCommand(context: CommandContext): ExecuteResult | Promise<ExecuteResult> {
-  // windows expects env vars to be upcased
-  let args;
-  if (isWindows) {
-    args = context.args.map((arg) => arg.toUpperCase());
-  } else {
-    args = context.args;
-  }
-
   try {
-    const result = executePrintEnv(context.env, args);
-    const code = args.some((arg) => context.env[arg] === undefined) ? 1 : 0;
+    const { result, code } = executePrintEnv(context.env, context.args);
     const maybePromise = context.stdout.writeLine(result);
     if (maybePromise instanceof Promise) {
       return maybePromise.then(() => ({ code })).catch((err) => handleError(context, err));
@@ -34,19 +25,31 @@ function handleError(context: CommandContext, err: any): ExecuteResult | Promise
  * - if arguments are provided, return a string containing a list of all env variables as `repeat(KEY=VALUE\n)`
  * - if no arguments are provided, return a string containing a list of the values of the provided env vars as `repeat(VALUE\n)`
  */
-function executePrintEnv(env: Record<string, string>, args: string[]) {
+function executePrintEnv(env: Record<string, string>, args: string[]): { result: string; code: number } {
   if (args.length === 0) {
-    return Object.entries(env)
+    const result = Object.entries(env)
       // on windows, env vars are case insensitive
       .map(([key, val]) => `${isWindows ? key.toUpperCase() : key}=${val}`)
       .join("\n");
-  } else {
-    if (isWindows) {
-      args = args.map((arg) => arg.toUpperCase());
-    }
-    return Object.entries(env)
-      .filter(([key]) => args.includes(key))
-      .map(([_key, val]) => val)
-      .join("\n");
+    return { result, code: 0 };
   }
+  let lookup: Record<string, string> = env;
+  if (isWindows) {
+    // handle mixed-case keys (e.g. from RealEnv under exportEnv())
+    lookup = Object.create(null);
+    for (const [key, val] of Object.entries(env)) {
+      lookup[key.toUpperCase()] = val;
+    }
+  }
+  const values: string[] = [];
+  let code = 0;
+  for (const arg of args) {
+    const key = isWindows ? arg.toUpperCase() : arg;
+    if (Object.hasOwn(lookup, key)) {
+      values.push(lookup[key]);
+    } else {
+      code = 1;
+    }
+  }
+  return { result: values.join("\n"), code };
 }

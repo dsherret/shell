@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as nodePath from "node:path";
 import type { CommandContext } from "../commandHandler.ts";
 import { errorToString, resolvePath } from "../common.ts";
 import type { ExecuteResult } from "../result.ts";
@@ -24,25 +25,29 @@ interface RmFlags {
 
 async function executeRemove(cwd: string, args: string[]) {
   const flags = parseArgs(args);
-  await Promise.all(flags.paths.map((specifiedPath) => {
+  // validate and resolve every target upfront so an invalid path later in the
+  // argument list doesn't leave earlier deletions half-applied
+  const resolvedPaths: string[] = [];
+  for (const specifiedPath of flags.paths) {
     if (specifiedPath.length === 0) {
       throw new Error("Bug in dax. Specified path should have not been empty.");
     }
-
-    const path = resolvePath(cwd, specifiedPath);
-    if (path === "/") {
-      // just in case...
+    const resolved = resolvePath(cwd, specifiedPath);
+    if (nodePath.parse(resolved).root === resolved) {
+      // refuse filesystem roots (POSIX `/` and Windows drive/UNC roots)
       throw new Error("Cannot delete root directory. Maybe bug in dax? Please report this.");
     }
-
-    return removePath(path, flags.recursive).catch((err) => {
+    resolvedPaths.push(resolved);
+  }
+  await Promise.all(resolvedPaths.map((resolved) =>
+    removePath(resolved, flags.recursive).catch((err) => {
       if (flags.force && (err as any)?.code === "ENOENT") {
         return Promise.resolve();
       } else {
         return Promise.reject(err);
       }
-    });
-  }));
+    })
+  ));
 }
 
 async function removePath(filePath: string, recursive: boolean): Promise<void> {
@@ -90,7 +95,7 @@ export function parseArgs(args: string[]) {
       result.force = true;
     } else {
       if (arg.kind !== "Arg") bailUnsupported(arg);
-      result.paths.push(arg.arg.trim());
+      result.paths.push(arg.arg);
     }
   }
   if (result.paths.length === 0) {

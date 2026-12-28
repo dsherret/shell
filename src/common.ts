@@ -172,12 +172,27 @@ export class LoggerTreeBox extends TreeBox<(...args: any[]) => void> {
   }
 }
 
-/** lstat that doesn't throw when the path is not found. */
+/** Calls `stat` and returns `undefined` when the path is missing, has a non-directory parent, or hits a symlink loop. */
+export async function safeStat(path: string): Promise<fs.Stats | undefined> {
+  try {
+    return await fs.promises.stat(path);
+  } catch (err) {
+    const code = (err as any)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+      return undefined;
+    } else {
+      throw err;
+    }
+  }
+}
+
+/** Calls `lstat` and returns `undefined` when the path is missing or has a non-directory parent. */
 export async function safeLstat(path: string): Promise<fs.Stats | undefined> {
   try {
     return await fs.promises.lstat(path);
   } catch (err) {
-    if ((err as any)?.code === "ENOENT") {
+    const code = (err as any)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
       return undefined;
     } else {
       throw err;

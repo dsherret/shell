@@ -17,7 +17,7 @@ export function parseArgKinds(flags: string[]): ArgKind[] {
       result.push({ arg: arg.replace(/^--/, ""), kind: "LongFlag" });
     } else if (arg.startsWith("-")) {
       const flags = arg.replace(/^-/, "");
-      if (!isNaN(parseFloat(flags))) {
+      if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(flags)) {
         result.push({ arg, kind: "Arg" });
       } else {
         for (const c of flags) {
