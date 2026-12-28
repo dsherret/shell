@@ -1,4 +1,4 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
 import { Buffer } from "@std/io/buffer";
 import { createTempDir } from "@david/temp";
 import * as fs from "node:fs";
@@ -9,6 +9,7 @@ import {
   errorToString,
   getExecutableShebang,
   getExecutableShebangFromPath,
+  LoggerTreeBox,
   resolvePath,
   TreeBox,
 } from "./common.ts";
@@ -30,6 +31,11 @@ Deno.test("should get delay value", () => {
   assertEquals(delayToMs(`1.5h`), 1.5 * 1000 * 60 * 60);
   assertEquals(delayToMs(`1.2h11m`), 1.2 * 1000 * 60 * 60 + 11 * 1000 * 60);
   assertEquals(delayToMs(`1.1h50.2m20.1s`), 1.1 * 1000 * 60 * 60 + 50.2 * 1000 * 60 + 20.1 * 1000);
+  assertEquals(delayToMs(`1.5ms`), 2);
+  assertEquals(delayToMs(0), 0);
+  assertThrows(() => delayToMs(NaN), Error, "Invalid delay value");
+  assertThrows(() => delayToMs(Infinity), Error, "Invalid delay value");
+  assertThrows(() => delayToMs(-1), Error, "Invalid delay value");
 });
 
 Deno.test("should resolve absolute and relative paths", () => {
@@ -71,6 +77,10 @@ Deno.test("tree box should work storing values in a tree", () => {
   assertEquals(grandChildA2.getValue(), 5);
   assertEquals(box.getValue(), 4);
   assertEquals(childB.getValue(), 4);
+
+  const loggerBox = new LoggerTreeBox(() => {});
+  const loggerChild = loggerBox.createChild();
+  assertEquals(loggerChild instanceof LoggerTreeBox, true);
 });
 
 Deno.test("errorToString strips libuv error code prefixes", () => {

@@ -55,6 +55,7 @@ import {
   InheritStaticTextBypassWriter,
   InheritTailWriter,
   type InheritTailWriterOptions,
+  isStderrTty,
   NullPipeWriter,
   PipedBuffer,
   type Reader,
@@ -87,13 +88,13 @@ type BufferStdio = "inherit" | "null" | "streamed" | Buffer;
 export type StreamKind = "stdout" | "stderr" | "combined";
 
 class Deferred<T> {
-  #create: () => T | Promise<T>;
-  constructor(create: () => T | Promise<T>) {
+  #create: (signal: KillSignal) => T | Promise<T>;
+  constructor(create: (signal: KillSignal) => T | Promise<T>) {
     this.#create = create;
   }
 
-  create() {
-    return this.#create();
+  create(signal: KillSignal) {
+    return this.#create(signal);
   }
 }
 
@@ -183,7 +184,9 @@ export type BeforeCommandCallback = (
   builder: CommandBuilder,
 ) =>
   | CommandBuilder
+  | { commandBuilder: CommandBuilder }
   | Promise<CommandBuilder>
+  | Promise<{ commandBuilder: CommandBuilder }>
   | Promise<CommandResult>
   | void
   | Promise<void>;
@@ -230,6 +233,7 @@ let commandBuilderWithSignal: (builder: CommandBuilder, signal: KillSignal) => C
 // throwing when any are registered (the child is wrapped because it's itself
 // a promise and would otherwise be awaited by the caller's `await`)
 let spawnCommandBuilderAsync: (builder: CommandBuilder) => Promise<{ child: CommandChild }>;
+let resolveCommandBuilderState: (builder: CommandBuilder) => Promise<CommandBuilderState>;
 // reads back the signal that caused an abort from the private state, assigned
 // in KillSignal's static block so it can reach the private member
 let getAbortedSignalOf: (signal: KillSignal) => Signal | undefined;
@@ -273,6 +277,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
     spawnCommandBuilderAsync = async (builder) => ({
       child: parseAndSpawnCommand(await builder.#resolveStateForSpawn()),
     });
+    resolveCommandBuilderState = (builder) => builder.#resolveStateForSpawn();
   }
 
   #state: Readonly<CommandBuilderState> = {
@@ -386,20 +391,17 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    */
   spawn(): CommandChild {
     if (this.#state.beforeCommand != null && this.#state.beforeCommand.length > 0) {
-      // hooks may be async, but `.spawn()` is synchronous and must hand back a
-      // CommandChild whose pipedStdout/pipedStderr buffers and kill controller
-      // are already wired up. resolve async hooks via `await` instead, or use
-      // `.beforeCommandSync()` for sync-only hooks that work with `.spawn()`.
-      throw new Error(
-        ".spawn() cannot be used when .beforeCommand() hooks are registered; "
-          + "await the builder, call .then(), or use .beforeCommandSync() instead.",
-      );
+      throwBeforeCommandSpawnError();
     }
     // store a snapshot of the current command
     // in case someone wants to spawn multiple
     // commands with different state
     const callerStack = captureCallerStack(this.spawn);
-    return parseAndSpawnCommand(this.#runSyncHooks(), callerStack);
+    const state = this.#runSyncHooks();
+    if (state.beforeCommand != null && state.beforeCommand.length > 0) {
+      throwBeforeCommandSpawnError();
+    }
+    return parseAndSpawnCommand(state, callerStack);
   }
 
   #runSyncHooks(): CommandBuilderState {
@@ -427,7 +429,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
       builder = new CommandBuilder();
       builder.#state = syncState;
     }
-    const callbacks = this.#state.beforeCommand;
+    const callbacks = builder.#state.beforeCommand;
     if (callbacks == null || callbacks.length === 0) {
       return builder.#getClonedState();
     }
@@ -625,29 +627,37 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
           };
         });
       } else if (reader instanceof CommandBuilder) {
-        state.stdin = new Deferred(async () => {
-          const child = reader.stdout("piped").spawn();
+        const upstreamBuilder = unwrapCommandBuilder(reader) ?? reader;
+        state.stdin = new Deferred(async (signal) => {
+          const linked = linkInterpolatedCommandSignals(upstreamBuilder, signal);
+          let child: CommandChild | undefined;
           let stream: ReadableStream<Uint8Array>;
           try {
+            ({ child } = await spawnCommandBuilderAsync(linked.builder.stdout("piped")));
             stream = child.stdout();
           } catch (err) {
-            // child spawned but its stdout can't be streamed (e.g.
-            // captureCombined), so kill and reap it before surfacing the error
-            child.kill();
-            try {
-              await child;
-            } catch {
-              // ignore
+            linked.unsubscribe();
+            if (child != null) {
+              // child spawned but its stdout can't be streamed (e.g.
+              // captureCombined), so kill and reap it before surfacing the error
+              child.kill();
+              try {
+                await child;
+              } catch {
+                // ignore
+              }
             }
             throw err;
           }
+          const spawnedChild = child;
           return {
             stream,
             async dispose() {
+              linked.unsubscribe();
               // streamReader.cancel() already signals the child when the stream
               // was still open; wait for it to finish cleanly
               try {
-                await child;
+                await spawnedChild;
               } catch {
                 // ignore — upstream was killed because downstream finished
               }
@@ -1148,8 +1158,8 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    * ```
    */
   linesIter(kind: Exclude<StreamKind, "combined"> = "stdout"): AsyncIterableIterator<string> {
-    const child = this.quiet(kind).spawn();
-    return iterateLines(child, kind);
+    const callerStack = captureCallerStack(this.linesIter);
+    return iterateLines(this.quiet(kind), kind, callerStack);
   }
 
   /**
@@ -1314,12 +1324,17 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
   }
 
   if (state.printCommand) {
-    // when tailDisplay is on AND its header is showing, the scrolling
-    // region's header already announces the command and gets promoted to
-    // scrollback on finalize — skip the upfront log so we don't print
-    // twice. when the user opted into `header: false` there's no live
-    // label, so the upfront log still runs.
-    const tailHidesCommand = state.tailDisplay !== false && state.tailDisplay.header !== false;
+    // when tailDisplay is actively rendering a live header on a TTY, that
+    // header already announces the command and gets promoted to scrollback on
+    // finalize — skip the upfront log so we don't print twice. when header is
+    // hidden/blank, stderr is not a TTY, or no stream is tailed, still log upfront.
+    const canTailKind = (kind: ShellPipeWriterKind) => kind === "inherit" || kind === "inheritPiped";
+    const headerOpt = state.tailDisplay === false ? false : state.tailDisplay.header;
+    const hasLiveHeader = headerOpt !== false && (typeof headerOpt !== "string" || headerOpt.trim().length > 0);
+    const tailHidesCommand = state.tailDisplay !== false
+      && hasLiveHeader
+      && isStderrTty()
+      && (canTailKind(state.stdout.kind) || canTailKind(state.stderr.kind));
     if (!tailHidesCommand) {
       state.printCommandLogger.getValue()(getDisplayCommandText(state.command));
     }
@@ -1334,7 +1349,9 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
   let timedOut = false;
   let stdoutBuffer: ReturnType<typeof getBuffers>[0];
   let stderrBuffer: ReturnType<typeof getBuffers>[1];
-  let combinedBuffer: ReturnType<typeof getBuffers>[2];
+  let stdoutResultBuffer: ReturnType<typeof getBuffers>[2];
+  let stderrResultBuffer: ReturnType<typeof getBuffers>[3];
+  let combinedBuffer: ReturnType<typeof getBuffers>[4];
   let stdoutErrorRing: ByteRingBuffer | undefined;
   let stderrErrorRing: ByteRingBuffer | undefined;
   let combinedErrorRing: ByteRingBuffer | undefined;
@@ -1362,15 +1379,17 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
     // its final state — applying header/errorHeader/promote AFTER the writer
     // has registered with the renderer can leave a one-tick window where the
     // pinned region paints without a header.
-    const resolvedTailWriterOptions = state.tailDisplay !== false
+    const resolvedTailWriterOptions = state.tailDisplay !== false && isStderrTty()
       ? resolveTailWriterOptions(state.tailDisplay, getDisplayCommandText(state.command), Boolean(state.printCommand))
       : undefined;
+    const hasProgressBars = staticText.hasText();
     const pipeInheritStdout = (state.stdout.kind === "inherit" || state.stdout.kind === "inheritPiped")
       && shouldPipeInheritedStdio(1);
     const pipeInheritStderr = (state.stderr.kind === "inherit" || state.stderr.kind === "inheritPiped")
       && shouldPipeInheritedStdio(2);
-    [stdoutBuffer, stderrBuffer, combinedBuffer] = getBuffers(
+    [stdoutBuffer, stderrBuffer, stdoutResultBuffer, stderrResultBuffer, combinedBuffer] = getBuffers(
       resolvedTailWriterOptions,
+      hasProgressBars,
       pipeInheritStdout,
       pipeInheritStderr,
     );
@@ -1396,27 +1415,27 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
       if (captureStdout) stdoutErrorRing = new ByteRingBuffer(errorTailMaxBytes);
       if (captureStderr) stderrErrorRing = new ByteRingBuffer(errorTailMaxBytes);
     }
-    // when tailDisplay, errorTail, or non-blocking/Jupyter stdio forwarding needs
-    // to tap a stream that would otherwise bypass our writer chain (an "inherit"
-    // stream connects the child directly to the parent's fd; a "null" stream
-    // wires the child to /dev/null at the OS level), force the shell-level kind
-    // to a piped variant so the executable handler reads bytes back through our
-    // chain and our wrapped writer (which forwards to stdoutStream /
-    // stdoutAsyncWriter / NullPipeWriter as appropriate) gets a chance to handle
-    // them. user-facing `state.stdout.kind` stays unchanged so callers observing
-    // the builder see what they configured.
-    const tailEnabled = state.tailDisplay !== false;
+    // when tailDisplay, errorTail, active staticText progress bars, or
+    // non-blocking/Jupyter stdio forwarding needs to tap a stream that would
+    // otherwise bypass our writer chain (an "inherit" stream connects the
+    // child directly to the parent's fd; a "null" stream wires the child to
+    // /dev/null at the OS level), force the shell-level kind to a piped
+    // variant so the executable handler reads bytes back through our chain and
+    // our wrapped writer gets a chance to handle them. user-facing
+    // `state.stdout.kind` stays unchanged so callers observing the builder see
+    // what they configured.
+    const tailEnabled = tailWriters.length > 0;
     const stdoutShellKind = resolveShellKind(
       state.stdout.kind,
       tailEnabled,
       stdoutErrorRing != null,
-      pipeInheritStdout,
+      pipeInheritStdout || hasProgressBars,
     );
     const stderrShellKind = resolveShellKind(
       state.stderr.kind,
       tailEnabled,
       stderrErrorRing != null,
-      pipeInheritStderr,
+      pipeInheritStderr || hasProgressBars,
     );
     const stdoutInner = stdoutBuffer === "null"
       ? new NullPipeWriter()
@@ -1509,14 +1528,15 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
             stdoutRing: stdoutErrorRing,
             stderrRing: stderrErrorRing,
             combinedRing: combinedErrorRing,
+            encoding: state.encoding,
           });
         }
       }
       for (const tw of tailWriters) tw.finalize();
       const result = new CommandResult(
         code,
-        finalizeCommandResultBuffer(stdoutBuffer),
-        finalizeCommandResultBuffer(stderrBuffer),
+        finalizeCommandResultBuffer(stdoutResultBuffer),
+        finalizeCommandResultBuffer(stderrResultBuffer),
         combinedBuffer instanceof Buffer ? combinedBuffer : undefined,
         state.encoding,
       );
@@ -1529,8 +1549,8 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
       }
     } catch (err) {
       for (const tw of tailWriters) tw.finalizeForError();
-      finalizeCommandResultBufferForError(stdoutBuffer, err as Error);
-      finalizeCommandResultBufferForError(stderrBuffer, err as Error);
+      finalizeCommandResultBufferForError(stdoutResultBuffer, err as Error);
+      finalizeCommandResultBufferForError(stderrResultBuffer, err as Error);
       const rejectErr = await cleanupDisposablesAndMaybeGetError(err);
       attachCallerStack(rejectErr, callerStack);
       reject(rejectErr);
@@ -1614,7 +1634,7 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
       }
       return { reader: stdin };
     } else if (state.stdin instanceof Deferred) {
-      const created = await state.stdin.create();
+      const created = await state.stdin.create(signal);
       if (created instanceof ReadableStream) {
         const streamReader = created.getReader();
         asyncDisposables.push({
@@ -1684,10 +1704,10 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
 
   function getBuffers(
     resolvedTailWriterOptions: InheritTailWriterOptions | undefined,
+    hasProgressBars: boolean,
     pipeInheritStdout: boolean,
     pipeInheritStderr: boolean,
   ) {
-    const hasProgressBars = staticText.hasText();
     // when tailDisplay is on, wrap any terminal-bound stream in an
     // InheritTailWriter. when both stdout and stderr are tailed, share the
     // scrolling region between them so the two streams interleave into one
@@ -1714,10 +1734,14 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
       return [
         getCapturingBuffer(stdoutBuffer, combinedBuffer),
         getCapturingBuffer(stderrBuffer, combinedBuffer),
+        // keep the inner per-stream buffers for CommandResult.stdout / .stderr
+        // so they only contain their own stream while .combined holds both
+        stdoutBuffer,
+        stderrBuffer,
         combinedBuffer,
       ] as const;
     }
-    return [stdoutBuffer, stderrBuffer, undefined] as const;
+    return [stdoutBuffer, stderrBuffer, stdoutBuffer, stderrBuffer, undefined] as const;
 
     function canTail(kind: ShellPipeWriterKind): boolean {
       return kind === "inherit" || kind === "inheritPiped";
@@ -1880,6 +1904,7 @@ export class ShellError extends Error {
 
   #cachedMessage: string | undefined;
   #baseMessage: string;
+  #isCombined: boolean;
 
   /** @internal */
   constructor(options: {
@@ -1889,6 +1914,7 @@ export class ShellError extends Error {
     stdoutRing: ByteRingBuffer | undefined;
     stderrRing: ByteRingBuffer | undefined;
     combinedRing: ByteRingBuffer | undefined;
+    encoding?: string | undefined;
   }) {
     super();
     this.exitCode = options.exitCode;
@@ -1901,20 +1927,21 @@ export class ShellError extends Error {
     } else {
       this.#baseMessage = `Exited with code: ${options.exitCode}`;
     }
+    const decoder = options.encoding ? new TextDecoder(options.encoding) : textDecoder;
     // decode ring buffers eagerly into strings (cheap — bounded to maxBytes)
     // so we can drop the ring references and expose simple string properties.
-    if (options.combinedRing != null && options.combinedRing.size > 0) {
-      // combined mode: both streams share a ring, so stdout and stderr
-      // contain the same interleaved text.
-      const combined = textDecoder.decode(options.combinedRing.toBytes());
-      this.stdout = combined;
-      this.stderr = combined;
+    if (options.combinedRing != null) {
+      this.#isCombined = true;
+      const combined = options.combinedRing.size > 0 ? decoder.decode(options.combinedRing.toBytes()) : "";
+      this.stdout = options.stdoutRing != null ? combined : "";
+      this.stderr = options.stderrRing != null ? combined : "";
     } else {
+      this.#isCombined = false;
       this.stdout = options.stdoutRing != null && options.stdoutRing.size > 0
-        ? textDecoder.decode(options.stdoutRing.toBytes())
+        ? decoder.decode(options.stdoutRing.toBytes())
         : "";
       this.stderr = options.stderrRing != null && options.stderrRing.size > 0
-        ? textDecoder.decode(options.stderrRing.toBytes())
+        ? decoder.decode(options.stderrRing.toBytes())
         : "";
     }
     // delete the own `message` property set by `super()` so the prototype
@@ -1924,7 +1951,7 @@ export class ShellError extends Error {
 
   override get message(): string {
     if (this.#cachedMessage == null) {
-      this.#cachedMessage = this.#baseMessage + formatErrorTailSuffix(this.stdout, this.stderr);
+      this.#cachedMessage = this.#baseMessage + formatErrorTailSuffix(this.stdout, this.stderr, this.#isCombined);
     }
     return this.#cachedMessage;
   }
@@ -1964,13 +1991,14 @@ export class CommandResult {
 
   /** Raw decoded stdout text. */
   get stdout(): string {
-    if (!this.#memoizedStdout) {
+    if (this.#memoizedStdout === undefined) {
       this.#memoizedStdout = this.#textDecoder.decode(this.stdoutBytes);
     }
     return this.#memoizedStdout;
   }
 
   #memoizedStdoutJson: any | undefined;
+  #hasMemoizedStdoutJson = false;
 
   /**
    * Stdout text as JSON.
@@ -1978,8 +2006,9 @@ export class CommandResult {
    * @remarks Will throw if it can't be parsed as JSON.
    */
   get stdoutJson(): any {
-    if (this.#memoizedStdoutJson == null) {
+    if (!this.#hasMemoizedStdoutJson) {
       this.#memoizedStdoutJson = JSON.parse(this.stdout);
+      this.#hasMemoizedStdoutJson = true;
     }
     return this.#memoizedStdoutJson;
   }
@@ -2001,15 +2030,16 @@ export class CommandResult {
 
   #memoizedStderr: string | undefined;
 
-  /** Raw decoded stdout text. */
+  /** Raw decoded stderr text. */
   get stderr(): string {
-    if (!this.#memoizedStderr) {
+    if (this.#memoizedStderr === undefined) {
       this.#memoizedStderr = this.#textDecoder.decode(this.stderrBytes);
     }
     return this.#memoizedStderr;
   }
 
   #memoizedStderrJson: any | undefined;
+  #hasMemoizedStderrJson = false;
 
   /**
    * Stderr text as JSON.
@@ -2017,8 +2047,9 @@ export class CommandResult {
    * @remarks Will throw if it can't be parsed as JSON.
    */
   get stderrJson(): any {
-    if (this.#memoizedStderrJson == null) {
+    if (!this.#hasMemoizedStderrJson) {
       this.#memoizedStderrJson = JSON.parse(this.stderr);
+      this.#hasMemoizedStderrJson = true;
     }
     return this.#memoizedStderrJson;
   }
@@ -2042,8 +2073,8 @@ export class CommandResult {
 
   /** Raw combined stdout and stderr text. */
   get combined(): string {
-    if (!this.#memoizedCombined) {
-      this.#memoizedCombined = textDecoder.decode(this.combinedBytes);
+    if (this.#memoizedCombined === undefined) {
+      this.#memoizedCombined = this.#textDecoder.decode(this.combinedBytes);
     }
     return this.#memoizedCombined;
   }
@@ -2359,17 +2390,17 @@ function wrapWithErrorTailCapture(
 }
 
 /** Format the suffix appended to the error message from the already-decoded
- * stdout/stderr strings. When both reference the same string (combined mode),
- * the output is rendered without stream labels. Returns `""` when both are
- * empty. */
+ * stdout/stderr strings. In combined mode, the output is rendered without
+ * stream labels. Returns `""` when both are empty. */
 function formatErrorTailSuffix(
   stdoutText: string,
   stderrText: string,
+  isCombined: boolean,
 ): string {
   if (stdoutText.length === 0 && stderrText.length === 0) return "";
-  // combined mode: both properties point to the same interleaved string
-  if (stdoutText === stderrText) {
-    return `\n\n${stripTrailingNewline(stdoutText)}`;
+  if (isCombined) {
+    const combined = stdoutText.length > 0 ? stdoutText : stderrText;
+    return `\n\n${stripTrailingNewline(combined)}`;
   }
   // when only one stream has content, surface it without a label so the
   // common case (just stderr) reads naturally. when both have content,
@@ -2857,15 +2888,15 @@ function templateInner(
           } else if (expr instanceof WritableStream) {
             handleWritableStream(() => expr);
           } else if (expr instanceof Uint8Array) {
-            let pos = 0;
             handleWritableStream(() => {
+              let pos = 0;
               return new WritableStream<Uint8Array>({
                 write(chunk) {
                   const nextPos = chunk.length + pos;
                   if (nextPos > expr.length) {
                     const chunkLength = expr.length - pos;
-                    expr.set(chunk.slice(0, chunkLength), pos); // fill as much as we can
-                    throw new Error(`Overflow writing ${nextPos} bytes to Uint8Array (length: ${exprsCount}).`);
+                    expr.set(chunk.subarray(0, chunkLength), pos); // fill as much as we can
+                    throw new Error(`Overflow writing ${nextPos} bytes to Uint8Array (length: ${expr.length}).`);
                   }
                   expr.set(chunk, pos);
                   pos = nextPos;
@@ -3000,6 +3031,8 @@ export function createRedirectScanner(): {
 } {
   let quoteChar: '"' | "'" | undefined;
   let escaped = false;
+  let inComment = false;
+  let atWordStart = true;
   let redirect: "<" | ">" | undefined;
   let scannedLength = 0;
   return {
@@ -3009,29 +3042,52 @@ export function createRedirectScanner(): {
     scan(text: string): "<" | ">" | undefined {
       for (let i = scannedLength; i < text.length; i++) {
         const char = text[i];
+        if (inComment) {
+          if (char === "\n") {
+            inComment = false;
+            atWordStart = true;
+          }
+          continue;
+        }
         if (quoteChar === "'") {
           // a backslash isn't an escape within single quotes
           if (char === "'") {
             quoteChar = undefined;
           }
+          atWordStart = false;
           redirect = undefined;
         } else if (escaped) {
           escaped = false; // the escaped character is literal text
+          atWordStart = false;
           redirect = undefined;
         } else if (char === "\\") {
           escaped = true;
+          atWordStart = false;
           redirect = undefined;
         } else if (quoteChar === '"') {
           if (char === '"') {
             quoteChar = undefined;
           }
+          atWordStart = false;
+          redirect = undefined;
+        } else if (char === "#" && atWordStart) {
+          inComment = true;
           redirect = undefined;
         } else if (char === '"' || char === "'") {
           quoteChar = char;
+          atWordStart = false;
           redirect = undefined;
         } else if (char === "<" || char === ">") {
           redirect = char;
-        } else if (!isWhitespace(char)) {
+          atWordStart = true;
+        } else if (isWhitespace(char)) {
+          // newlines and other whitespace may separate a redirect operator from its target
+          atWordStart = true;
+        } else if (char === ";" || char === "&" || char === "|" || char === "(" || char === ")") {
+          redirect = undefined;
+          atWordStart = true;
+        } else {
+          atWordStart = false;
           redirect = undefined;
         }
       }
@@ -3051,6 +3107,7 @@ export function createRedirectScanner(): {
      * and the appended `&<fd>` is plain text that satisfies the redirect. */
     resyncAfterRedirect(text: string) {
       redirect = undefined;
+      atWordStart = false;
       scannedLength = text.length;
     },
   };
@@ -3177,8 +3234,16 @@ function wrapCommandBuilderNonThenable(builder: CommandBuilder): CommandBuilder 
 }
 
 function unwrapCommandBuilder(result: unknown): CommandBuilder | undefined {
-  if (!(result instanceof CommandBuilder)) return undefined;
-  return proxyToCommandBuilder.get(result) ?? result;
+  if (result instanceof CommandBuilder) {
+    return proxyToCommandBuilder.get(result) ?? result;
+  }
+  if (result != null && typeof result === "object" && "commandBuilder" in result) {
+    const inner = (result as { commandBuilder: unknown }).commandBuilder;
+    if (inner instanceof CommandBuilder) {
+      return proxyToCommandBuilder.get(inner) ?? inner;
+    }
+  }
+  return undefined;
 }
 
 function attachCallerStack(err: unknown, callerStack: string | undefined): void {
@@ -3213,13 +3278,48 @@ function splitLines(text: string): string[] {
   return lines;
 }
 
+function throwBeforeCommandSpawnError(): never {
+  // hooks may be async, but `.spawn()` is synchronous and must hand back a
+  // CommandChild whose pipedStdout/pipedStderr buffers and kill controller
+  // are already wired up. resolve async hooks via `await` instead, or use
+  // `.beforeCommandSync()` for sync-only hooks that work with `.spawn()`.
+  throw new Error(
+    ".spawn() cannot be used when .beforeCommand() hooks are registered; "
+      + "await the builder, call .then(), or use .beforeCommandSync() instead.",
+  );
+}
+
 async function* iterateLines(
-  child: CommandChild,
+  builder: CommandBuilder,
   kind: "stdout" | "stderr",
+  callerStack: string | undefined,
 ): AsyncIterableIterator<string> {
-  const stream = kind === "stdout" ? child.stdout() : child.stderr();
+  let decoder: TextDecoder;
+  let child: CommandChild;
+  try {
+    const state = await resolveCommandBuilderState(builder);
+    // construct TextDecoder before spawning so an invalid encoding fails fast
+    // without spawning and leaking a child process
+    decoder = state.encoding ? new TextDecoder(state.encoding) : new TextDecoder();
+    child = parseAndSpawnCommand(state, callerStack);
+  } catch (err) {
+    attachCallerStack(err, callerStack);
+    throw err;
+  }
+  let stream: ReadableStream<Uint8Array>;
+  try {
+    stream = kind === "stdout" ? child.stdout() : child.stderr();
+  } catch (err) {
+    child.kill();
+    try {
+      await child;
+    } catch {
+      // ignore
+    }
+    attachCallerStack(err, callerStack);
+    throw err;
+  }
   const reader = stream.getReader();
-  const decoder = new TextDecoder();
   let buffer = "";
   let completed = false;
   try {

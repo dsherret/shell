@@ -1,4 +1,4 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
 import { ByteRingBuffer } from "./byteRingBuffer.ts";
 
 function bytes(...values: number[]): Uint8Array {
@@ -88,4 +88,10 @@ Deno.test("toBytes returns a fresh copy each call", () => {
   a[0] = 99;
   assertEquals(b[0], 1);
   assertEquals(buf.toBytes()[0], 1);
+});
+
+Deno.test("rejects non-finite capacity", () => {
+  assertThrows(() => new ByteRingBuffer(NaN), RangeError);
+  assertThrows(() => new ByteRingBuffer(Infinity), RangeError);
+  assertThrows(() => new ByteRingBuffer(-Infinity), RangeError);
 });

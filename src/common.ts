@@ -73,12 +73,15 @@ export type Delay =
 /** Converts a {@link Delay} value into the equivalent number of milliseconds. */
 export function delayToMs(delay: Delay): number {
   if (typeof delay === "number") {
+    if (!Number.isFinite(delay) || delay < 0) {
+      throw new Error(`Invalid delay value: ${delay}`);
+    }
     return delay;
   } else if (typeof delay === "string") {
     // code seems kind of repetitive
-    const msMatch = delay.match(/^([0-9]+)ms$/);
+    const msMatch = delay.match(/^([0-9]+\.?[0-9]*)ms$/);
     if (msMatch != null) {
-      return parseInt(msMatch[1], 10);
+      return Math.round(parseFloat(msMatch[1]));
     }
     const secondsMatch = delay.match(/^([0-9]+\.?[0-9]*)s$/);
     if (secondsMatch != null) {
@@ -162,6 +165,10 @@ export class LoggerTreeBox extends TreeBox<(...args: any[]) => void> {
         innerValue(...args);
       });
     };
+  }
+
+  override createChild(): LoggerTreeBox {
+    return new LoggerTreeBox(this);
   }
 }
 

@@ -1,4 +1,4 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
 import { LineRingBuffer } from "./lineRingBuffer.ts";
 
 Deno.test("empty buffer reports zero size and yields nothing", () => {
@@ -84,4 +84,21 @@ Deno.test("capacity is coerced to at least 1", () => {
   buf.push("a");
   buf.push("b");
   assertEquals(Array.from(buf), ["b"]);
+});
+
+Deno.test("floors fractional capacity, rejects non-finite capacity, and sanitizes takeLast", () => {
+  assertThrows(() => new LineRingBuffer(NaN), RangeError);
+  assertThrows(() => new LineRingBuffer(Infinity), RangeError);
+  assertThrows(() => new LineRingBuffer(-Infinity), RangeError);
+
+  const buf = new LineRingBuffer(2.9);
+  assertEquals(buf.capacity, 2);
+  buf.push("a");
+  buf.push("b");
+  buf.push("c");
+  assertEquals(Array.from(buf), ["b", "c"]);
+  assertEquals(Array.from(buf.takeLast(1.7)), ["c"]);
+  assertEquals(Array.from(buf.takeLast(NaN)), []);
+  assertEquals(Array.from(buf.takeLast(-Infinity)), []);
+  assertEquals(Array.from(buf.takeLast(Infinity)), ["b", "c"]);
 });
