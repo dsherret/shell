@@ -1024,14 +1024,27 @@ export async function pipeReadableToWriterSync(
   signal: AbortSignal | KillSignal,
 ) {
   const reader = readable.getReader();
-  while (!signal.aborted) {
-    const result = await reader.read();
-    if (result.done) {
-      break;
+  let finished = false;
+  try {
+    while (!signal.aborted) {
+      const result = await reader.read();
+      if (result.done) {
+        finished = true;
+        break;
+      }
+      const maybePromise = writer.writeAll(result.value);
+      if (maybePromise) {
+        await maybePromise;
+      }
     }
-    const maybePromise = writer.writeAll(result.value);
-    if (maybePromise) {
-      await maybePromise;
+  } finally {
+    if (!finished) {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore, the stream may have errored
+      }
     }
+    reader.releaseLock();
   }
 }

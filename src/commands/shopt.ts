@@ -12,7 +12,7 @@ function invalidOptionError(context: CommandContext, name: string) {
   return context.error(`shopt: ${name}: invalid shell option name`);
 }
 
-export function shoptCommand(context: CommandContext): ExecuteResult | Promise<ExecuteResult> {
+export async function shoptCommand(context: CommandContext): Promise<ExecuteResult> {
   const args = context.args;
 
   // -s or -u must be the first argument (like bash)
@@ -33,7 +33,7 @@ export function shoptCommand(context: CommandContext): ExecuteResult | Promise<E
   const options: ShellOption[] = [];
   for (const arg of optionArgs) {
     if (!isShoptOption(arg)) {
-      return invalidOptionError(context, arg);
+      return await invalidOptionError(context, arg);
     }
     options.push(arg);
   }
@@ -53,9 +53,9 @@ export function shoptCommand(context: CommandContext): ExecuteResult | Promise<E
 
   if (options.length === 0) {
     // print all shopt options (alphabetical order)
-    context.stdout.writeLine(`failglob\t${currentOptions.failglob ? "on" : "off"}`);
-    context.stdout.writeLine(`globstar\t${currentOptions.globstar ? "on" : "off"}`);
-    context.stdout.writeLine(`nullglob\t${currentOptions.nullglob ? "on" : "off"}`);
+    await context.stdout.writeLine(`failglob\t${currentOptions.failglob ? "on" : "off"}`);
+    await context.stdout.writeLine(`globstar\t${currentOptions.globstar ? "on" : "off"}`);
+    await context.stdout.writeLine(`nullglob\t${currentOptions.nullglob ? "on" : "off"}`);
     return { code: 0 };
   } else {
     // print specified options and return non-zero if any are off
@@ -65,7 +65,7 @@ export function shoptCommand(context: CommandContext): ExecuteResult | Promise<E
       if (!isOn) {
         anyOff = true;
       }
-      context.stdout.writeLine(`${opt}\t${isOn ? "on" : "off"}`);
+      await context.stdout.writeLine(`${opt}\t${isOn ? "on" : "off"}`);
     }
     return { code: anyOff ? 1 : 0 };
   }

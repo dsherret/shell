@@ -1323,8 +1323,7 @@ async function executeUnresolvedCommand(
 ): Promise<ExecuteResult> {
   const resolvedCommand = await resolveCommand(unresolvedCommand, context);
   if (resolvedCommand === false) {
-    context.stderr.writeLine(`dax: ${unresolvedCommand.name}: command not found`);
-    return { code: 127 };
+    return await context.error(127, `dax: ${unresolvedCommand.name}: command not found`);
   }
   if (resolvedCommand.kind === "shebang") {
     return executeUnresolvedCommand(resolvedCommand.command, [...resolvedCommand.args, ...commandArgs], context);
