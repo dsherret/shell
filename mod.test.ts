@@ -5220,3 +5220,77 @@ Deno.test("printenv preserves argument order and duplicates and export ignores e
   assertEquals(exported.code, 0);
   assertEquals(exported.stdout, "ok\n");
 });
+
+Deno.test("cat and pipelines transfer >64KiB payloads accurately and preserve exit codes", async () => {
+  await withTempDir(async (dir) => {
+    const payload = new Uint8Array(200 * 1024);
+    for (let i = 0; i < payload.length; i++) {
+      // mix high bits so each 64 KiB chunk has distinct byte content
+      payload[i] = ((i * 31) ^ (i >>> 8) ^ (i >>> 16)) & 0xff;
+    }
+    const bigFile = dir.join("big.bin");
+    bigFile.writeSync(payload);
+
+    const direct = await $`cat ${bigFile}`.stdout("piped");
+    assertEquals(direct.stdoutBytes, payload);
+
+    const piped = await $`cat ${bigFile} | cat | cat`.stdout("piped");
+    assertEquals(piped.stdoutBytes, payload);
+
+    // pipeline exit codes with and without pipefail (final stage wired directly to stdout)
+    assertEquals(await $`exit 3 | exit 5 | true`.noThrow().code(), 0);
+    assertEquals(await $`exit 3 | exit 5 | true`.pipefail().noThrow().code(), 5);
+    assertEquals(await $`true | exit 7`.noThrow().code(), 7);
+    assertEquals(await $`true | exit 7`.pipefail().noThrow().code(), 7);
+
+    // final stage redirect overrides outer stdout cleanly
+    const outFile = dir.join("out.txt");
+    const redirected = await $`echo hello | cat > ${outFile}`.stdout("piped");
+    assertEquals(redirected.stdout, "");
+    assertEquals(outFile.readTextSync(), "hello\n");
+  });
+});
+
+Deno.test("ShellEnv CoW and simple-command context isolation prevent env, cwd, and shellOptions leaks", async () => {
+  await withTempDir(async (dir) => {
+    dir.join("sub").mkdirSync();
+
+    // prefix assignment does not leak to following commands
+    const prefixRes = await $`FOO=temp echo $FOO; echo "after:$FOO"`.cwd(dir).env("FOO", "orig").stdout("piped");
+    assertEquals(prefixRes.stdout, "temp\nafter:orig\n");
+
+    // subshell and command substitution mutations do not leak to outer shell
+    const subRes =
+      await $`export A=1; (export A=2; cd sub; echo $A); echo "$(export A=3; cd sub; echo $A)"; echo "$A:$(pwd)"`
+        .cwd(dir)
+        .stdout("piped");
+    const realDir = fs.realpathSync(dir.toString());
+    const lines = subRes.stdout.trim().split("\n");
+    assertEquals(lines[0], "2");
+    assertEquals(lines[1], "3");
+    assertEquals(lines[2].startsWith("1:"), true);
+    assertEquals(fs.realpathSync(lines[2].slice(2)), realDir);
+
+    // custom command mutating context.shellOptions must not mutate enclosing shell options
+    const mutated = await $`mutate_opts; exit 4 | true`
+      .registerCommand("mutate_opts", (ctx) => {
+        ctx.shellOptions.pipefail = true;
+        return { code: 0 };
+      })
+      .noThrow()
+      .code();
+    assertEquals(mutated, 0);
+  });
+});
+
+Deno.test("interpolated command builders remain isolated across repeated executions", async () => {
+  let count = 0;
+  const inner = $`counter`.registerCommand("counter", (ctx) => {
+    count++;
+    ctx.stdout.writeLine(`run-${count}`);
+    return { code: 0 };
+  });
+  const outer = $`echo val:${inner}`;
+  assertEquals(await outer.text(), "val:run-1");
+  assertEquals(await outer.text(), "val:run-2");
+});

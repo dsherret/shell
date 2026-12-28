@@ -238,11 +238,19 @@ interface ShellEnvOpts {
 
 class ShellEnv implements Env {
   #cwd: string | undefined;
-  #envVars: Record<string, string> = Object.create(null);
+  #envVars: Record<string, string>;
+  #shared: boolean;
+
+  constructor(envVars?: Record<string, string>, cwd?: string, shared = false) {
+    this.#envVars = envVars ?? Object.create(null);
+    this.#cwd = cwd;
+    this.#shared = shared;
+  }
 
   setCwd(cwd: string) {
     this.#cwd = cwd;
-    if (Object.hasOwn(this.#envVars, "PWD")) {
+    if (Object.hasOwn(this.#envVars, "PWD") && this.#envVars["PWD"] !== cwd) {
+      this.#ensureOwnEnvVars();
       this.#envVars["PWD"] = cwd;
     }
   }
@@ -259,8 +267,12 @@ class ShellEnv implements Env {
       key = key.toUpperCase();
     }
     if (value == null) {
-      delete this.#envVars[key];
-    } else {
+      if (Object.hasOwn(this.#envVars, key)) {
+        this.#ensureOwnEnvVars();
+        delete this.#envVars[key];
+      }
+    } else if (!Object.hasOwn(this.#envVars, key) || this.#envVars[key] !== value) {
+      this.#ensureOwnEnvVars();
       this.#envVars[key] = value;
     }
   }
@@ -276,8 +288,43 @@ class ShellEnv implements Env {
     return { ...this.#envVars };
   }
 
-  clone() {
-    return cloneEnv(this);
+  initialize(opts: ShellEnvOpts) {
+    this.#cwd = opts.cwd;
+    this.#shared = false;
+    this.#envVars = Object.create(null);
+    if (isWindows) {
+      for (const key of Object.keys(opts.env)) {
+        this.#envVars[key.toUpperCase()] = opts.env[key];
+      }
+      if (opts.unsetEnvVars != null) {
+        for (const key of opts.unsetEnvVars) {
+          delete this.#envVars[key.toUpperCase()];
+        }
+      }
+    } else {
+      Object.assign(this.#envVars, opts.env);
+      if (opts.unsetEnvVars != null) {
+        for (const key of opts.unsetEnvVars) {
+          delete this.#envVars[key];
+        }
+      }
+    }
+    if (Object.hasOwn(this.#envVars, "PWD")) {
+      this.#envVars["PWD"] = opts.cwd;
+    }
+  }
+
+  clone(): Env {
+    const cwd = this.getCwd();
+    this.#shared = true;
+    return new ShellEnv(this.#envVars, cwd, true);
+  }
+
+  #ensureOwnEnvVars() {
+    if (this.#shared) {
+      this.#envVars = Object.assign(Object.create(null), this.#envVars);
+      this.#shared = false;
+    }
   }
 }
 
@@ -312,16 +359,20 @@ class RealEnvWriteOnly implements Env {
   }
 
   clone(): Env {
-    return cloneEnv(this);
+    return this.shell.clone();
   }
 }
 
 function initializeEnv(env: Env, opts: ShellEnvOpts) {
+  if (env instanceof ShellEnv) {
+    env.initialize(opts);
+    return;
+  }
   // set cwd before mutating env vars so an invalid cwd fails without partially
   // updating process.env under exportEnv()
   env.setCwd(opts.cwd);
-  for (const [key, value] of Object.entries(opts.env)) {
-    env.setEnvVar(key, value);
+  for (const key of Object.keys(opts.env)) {
+    env.setEnvVar(key, opts.env[key]);
   }
   if (opts.unsetEnvVars != null) {
     for (const key of opts.unsetEnvVars) {
@@ -433,7 +484,7 @@ export type CommandRefResult = {
 /** State that never changes across the entire execution of the shell. */
 interface StaticContextState {
   signal: KillSignal;
-  commands: Record<string, CommandHandler>;
+  commands: Readonly<Record<string, CommandHandler>>;
   fds: StreamFds | undefined;
   commandRefs: Map<number, CommandRefInvoker> | undefined;
   processTracker: ProcessTracker | undefined;
@@ -600,7 +651,7 @@ export class Context {
         return context.signal;
       },
       get shellOptions() {
-        return context.getShellOptions();
+        return { ...context.getShellOptions() };
       },
       registerProcess(process: TrackedProcess): Disposable {
         return context.registerProcess(process);
@@ -662,8 +713,32 @@ export class Context {
   }
 }
 
-export function parseCommand(command: string): SequentialList {
-  return wasmInstance.parse(command) as SequentialList;
+const MAX_PARSE_CACHE_SIZE = 256;
+const MAX_PARSE_CACHE_KEY_LENGTH = 4096;
+const parseCommandCache = new Map<string, SequentialList>();
+const textDecoder = new TextDecoder();
+
+export function parseCommand(command: string, cacheable = true): SequentialList {
+  // skip caching very large scripts and commands with command-ref sentinels,
+  // whose AST is mutated in place by `replaceCommandRefSentinels`
+  if (!cacheable || command.length > MAX_PARSE_CACHE_KEY_LENGTH || command.includes("\0")) {
+    return wasmInstance.parse(command) as SequentialList;
+  }
+  const cached = parseCommandCache.get(command);
+  if (cached !== undefined) {
+    parseCommandCache.delete(command);
+    parseCommandCache.set(command, cached);
+    return cached;
+  }
+  const parsed = wasmInstance.parse(command) as SequentialList;
+  if (parseCommandCache.size >= MAX_PARSE_CACHE_SIZE) {
+    const oldestKey = parseCommandCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      parseCommandCache.delete(oldestKey);
+    }
+  }
+  parseCommandCache.set(command, parsed);
+  return parsed;
 }
 
 /** Gets the text to substitute into a command for an interpolated command
@@ -802,7 +877,7 @@ export interface SpawnOpts {
   stderr: ShellPipeWriter;
   env: Record<string, string>;
   unsetEnvVars?: string[];
-  commands: Record<string, CommandHandler>;
+  commands: Readonly<Record<string, CommandHandler>>;
   cwd: string;
   exportEnv: boolean;
   clearedEnv: boolean;
@@ -1343,16 +1418,21 @@ function executeCommandInner(command: CommandInner, context: Context): Promise<E
 }
 
 async function executeSimpleCommand(command: SimpleCommand, parentContext: Context) {
-  const context = parentContext.clone();
+  const hasEnvVars = command.envVars.length > 0;
+  // only clone the context when prefix env assignments need an isolated scope;
+  // command handlers cannot mutate `parentContext` directly through `CommandContext`
+  const context = hasEnvVars ? parentContext.clone() : parentContext;
   try {
     // apply the prefix assignments to the clone so that later assignments and
     // the args can reference earlier ones (ex. `FOO=1 BAR=$FOO $(true)`), while
     // capturing the evaluated pairs in case the command word expands to nothing
-    const assignments: { name: string; value: string }[] = [];
-    for (const envVar of command.envVars) {
-      const value = await evaluateWord(envVar.value, context);
-      context.setEnvVar(envVar.name, value);
-      assignments.push({ name: envVar.name, value });
+    const assignments = hasEnvVars ? [] as { name: string; value: string }[] : undefined;
+    if (hasEnvVars) {
+      for (const envVar of command.envVars) {
+        const value = await evaluateWord(envVar.value, context);
+        context.setEnvVar(envVar.name, value);
+        assignments!.push({ name: envVar.name, value });
+      }
     }
     const commandArgs = await evaluateArgs(command.args, context);
     if (context.signal.aborted) {
@@ -1366,7 +1446,9 @@ async function executeSimpleCommand(command: SimpleCommand, parentContext: Conte
       // substitution here, but dax discards that separately and returns 0.)
       return {
         code: 0,
-        changes: assignments.map(({ name, value }) => ({ kind: "shellvar" as const, name, value })),
+        changes: assignments != null
+          ? assignments.map(({ name, value }) => ({ kind: "shellvar" as const, name, value }))
+          : undefined,
       };
     }
     return await executeCommandArgs(commandArgs, context);
@@ -1437,40 +1519,6 @@ async function executeSubshell(subshell: Subshell, context: Context): Promise<Ex
   const result = await executeSequentialList(subshell, context.clone());
   // sub shells do not change the environment or cause an exit
   return { code: result.code };
-}
-
-async function pipeReaderToWriterSync(
-  reader: Reader,
-  writer: ShellPipeWriter,
-  signal: AbortSignal | KillSignal,
-) {
-  const buffer = new Uint8Array(1024);
-  while (!signal.aborted) {
-    const bytesRead = await reader.read(buffer);
-    if (bytesRead == null || bytesRead === 0) {
-      break;
-    }
-    const maybePromise = writer.writeAll(buffer.slice(0, bytesRead));
-    if (maybePromise) {
-      await maybePromise;
-    }
-  }
-}
-
-function pipeCommandPipeReaderToWriterSync(
-  reader: CommandPipeReader,
-  writer: ShellPipeWriter,
-  signal: KillSignal,
-) {
-  switch (reader) {
-    case "inherit":
-      return pipeReaderToWriterSync(stdinStream, writer, signal);
-    case "null":
-      return Promise.resolve();
-    default: {
-      return pipeReaderToWriterSync(reader, writer, signal);
-    }
-  }
 }
 
 type ResolvedCommand = ResolvedPathCommand | ResolvedShebangCommand | { kind: "aborted" } | false;
@@ -1613,9 +1661,11 @@ async function executePipeSequence(sequence: PipeSequence, context: Context): Pr
 
   const waitTasks: Promise<ExecuteResult>[] = [];
   let lastOutput = context.stdin;
-  for (const stage of stages) {
-    const buffer = new PipeSequencePipe();
-    const pipeWriter = new ShellPipeWriter("piped", buffer);
+  for (let i = 0; i < stages.length; i++) {
+    const stage = stages[i];
+    const isLast = i === stages.length - 1;
+    const buffer = isLast ? undefined : new PipeSequencePipe();
+    const pipeWriter = buffer != null ? new ShellPipeWriter("piped", buffer) : context.stdout;
     const newContext = stage.op === "stdoutStderr"
       ? context.withInner({
         stdout: pipeWriter,
@@ -1636,19 +1686,13 @@ async function executePipeSequence(sequence: PipeSequence, context: Context): Pr
         throw err;
       })
       .finally(() => {
-        buffer.close();
+        buffer?.close();
       });
     waitTasks.push(commandPromise);
-    lastOutput = buffer;
+    if (buffer != null) {
+      lastOutput = buffer;
+    }
   }
-  waitTasks.push(
-    pipeCommandPipeReaderToWriterSync(lastOutput, context.stdout, pipeController.signal)
-      .then(() => ({ code: 0 }))
-      .catch((err) => {
-        pipeController.kill();
-        throw err;
-      }),
-  );
 
   let results: ExecuteResult[];
   try {
@@ -1687,8 +1731,8 @@ async function executePipeSequence(sequence: PipeSequence, context: Context): Pr
       }
     }
   } else {
-    // without pipefail: return the last command's exit code (second to last in results array)
-    exitCode = results[results.length - 2].code;
+    // without pipefail: return the last command's exit code
+    exitCode = results[results.length - 1].code;
   }
 
   return { code: exitCode };
@@ -1743,6 +1787,9 @@ async function evaluateWord(word: Word, context: Context) {
 }
 
 async function evaluateWordParts(wordParts: WordPart[], context: Context) {
+  if (!hasBracePart(wordParts)) {
+    return await evaluateWordPartsInner(wordParts, context, false);
+  }
   // brace alternatives are expanded first into a list of brace-free part
   // lists (one per cartesian-product combination), then each is evaluated
   const result: string[] = [];
@@ -1750,6 +1797,15 @@ async function evaluateWordParts(wordParts: WordPart[], context: Context) {
     result.push(...await evaluateWordPartsInner(expanded, context, false));
   }
   return result;
+}
+
+function hasBracePart(parts: WordPart[]): boolean {
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].kind === "brace") {
+      return true;
+    }
+  }
+  return false;
 }
 
 // expands a flat list of word parts containing any number of brace
@@ -2003,7 +2059,7 @@ async function evaluateCommandSubstitution(list: SequentialList, context: Contex
     stdout: new ShellPipeWriter("piped", buffer),
   });
   await executeSequentialList(list, subContext);
-  const text = new TextDecoder().decode(buffer.bytes({ copy: false }));
+  const text = textDecoder.decode(buffer.bytes({ copy: false }));
   return text.replace(/\s+/g, " ").trim();
 }
 

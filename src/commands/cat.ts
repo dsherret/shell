@@ -19,10 +19,12 @@ export async function catCommand(
   }
 }
 
+const CAT_BUFFER_SIZE = 65536;
+
 async function executeCat(context: CommandContext) {
   const flags = parseCatArgs(context.args);
   let exitCode = 0;
-  const buf = new Uint8Array(1024);
+  const buf = new Uint8Array(CAT_BUFFER_SIZE);
 
   for (const path of flags.paths) {
     if (context.signal.aborted) {

@@ -3,10 +3,13 @@ import { stripAnsiCode } from "@std/fmt/colors";
 import { Buffer } from "@std/io/buffer";
 import { StaticTextContainer } from "@david/console-static-text";
 import {
+  CapturingBufferWriter,
+  CapturingBufferWriterSync,
   formatRanHeader,
   formatTailHeader,
   InheritStaticTextBypassWriter,
   InheritTailWriter,
+  pipeReaderToWritable,
   PipeSequencePipe,
   TailRenderer,
 } from "./pipes.ts";
@@ -551,4 +554,102 @@ Deno.test("InheritTailWriter flushes incomplete trailing UTF-8 sequence on error
   writer.finalizeForError();
   const out = fixture.flushPlain();
   assertStringIncludes(out, "ab\uFFFD");
+});
+
+Deno.test("InheritStaticTextBypassWriter writes full/split lines directly when buffer is empty and skips empty flush", () => {
+  let writeCalls = 0;
+  const output = new Buffer();
+  const inner = {
+    writeSync(p: Uint8Array) {
+      writeCalls++;
+      return output.writeSync(p);
+    },
+  };
+  const writer = new InheritStaticTextBypassWriter(inner);
+
+  // empty flush does not invoke inner writer
+  writer.flush();
+  assertEquals(writeCalls, 0);
+
+  // full line chunk when internal buffer is empty writes directly
+  writer.writeSync(encoder.encode("line1\n"));
+  assertEquals(decoder.decode(output.bytes()), "line1\n");
+  assertEquals(writeCalls, 1);
+
+  // chunk with newline in middle writes prefix directly and buffers tail
+  writer.writeSync(encoder.encode("line2\ntail"));
+  assertEquals(decoder.decode(output.bytes()), "line1\nline2\n");
+  assertEquals(writeCalls, 2);
+
+  // chunk with newline when buffer is non-empty flushes buffered prefix + head together
+  writer.writeSync(encoder.encode("-more\nrem"));
+  assertEquals(decoder.decode(output.bytes()), "line1\nline2\ntail-more\n");
+  assertEquals(writeCalls, 3);
+
+  // flush emits buffered tail and subsequent flush is a no-op
+  writer.flush();
+  assertEquals(decoder.decode(output.bytes()), "line1\nline2\ntail-more\nrem");
+  assertEquals(writeCalls, 4);
+  writer.flush();
+  assertEquals(writeCalls, 4);
+});
+
+Deno.test("CapturingBufferWriter and CapturingBufferWriterSync handle partial writes without aliasing", async () => {
+  const syncBuf = new Buffer();
+  const syncWriter = new CapturingBufferWriterSync(
+    {
+      writeSync(p: Uint8Array) {
+        return Math.min(2, p.byteLength);
+      },
+    },
+    syncBuf,
+  );
+  const input = encoder.encode("abcd");
+  assertEquals(syncWriter.writeSync(input), 2);
+  input.fill(0);
+  assertEquals(decoder.decode(syncBuf.bytes()), "ab");
+
+  const asyncBuf = new Buffer();
+  const asyncWriter = new CapturingBufferWriter(
+    {
+      write(p: Uint8Array) {
+        return Promise.resolve(Math.min(3, p.byteLength));
+      },
+    },
+    asyncBuf,
+  );
+  const input2 = encoder.encode("wxyz");
+  assertEquals(await asyncWriter.write(input2), 3);
+  input2.fill(0);
+  assertEquals(decoder.decode(asyncBuf.bytes()), "wxy");
+});
+
+Deno.test("pipeReaderToWritable transfers >64KiB without aliasing retained chunks", async () => {
+  const totalSize = 150 * 1024;
+  const source = new Uint8Array(totalSize);
+  for (let i = 0; i < totalSize; i++) {
+    // mix high bits so each 64 KiB chunk has distinct byte content
+    source[i] = ((i * 31) ^ (i >>> 8) ^ (i >>> 16)) & 0xff;
+  }
+  const reader = new Buffer(source);
+  const retainedChunks: Uint8Array[] = [];
+  const writable = new WritableStream<Uint8Array>({
+    write(chunk) {
+      // retain chunk directly without copying to catch buffer reuse bugs
+      retainedChunks.push(chunk);
+    },
+  });
+  const ac = new AbortController();
+  await pipeReaderToWritable(reader, writable, ac.signal);
+
+  assertEquals(retainedChunks.length > 1, true);
+  const uniqueBuffers = new Set(retainedChunks.map((c) => c.buffer));
+  assertEquals(uniqueBuffers.size, retainedChunks.length);
+  const reassembled = new Uint8Array(retainedChunks.reduce((sum, c) => sum + c.byteLength, 0));
+  let offset = 0;
+  for (const chunk of retainedChunks) {
+    reassembled.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  assertEquals(reassembled, source);
 });

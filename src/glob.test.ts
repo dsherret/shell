@@ -383,3 +383,24 @@ Deno.test("expandGlob: case-insensitive literal segments match all casings on ca
   }
   assertEquals(result.sort(), ["A/y.txt", "a/x.txt"]);
 });
+
+Deno.test("expandGlob: globstar shares readdir entries across pattern and literal segments", async () => {
+  await using tempDir = await createTempDir();
+  const root = tempDir.path.toString();
+  fs.mkdirSync(path.join(root, "a", "b"), { recursive: true });
+  fs.writeFileSync(path.join(root, "README.md"), "");
+  fs.writeFileSync(path.join(root, "a", "readme.md"), "");
+  fs.writeFileSync(path.join(root, "a", "b", "Readme.MD"), "");
+  fs.writeFileSync(path.join(root, "a", "b", "other.txt"), "");
+
+  const caseInsensitive = [];
+  for await (const entry of expandGlob("**/readme.md", { root, caseInsensitive: true })) {
+    caseInsensitive.push(path.relative(root, entry.path).split(path.sep).join("/"));
+  }
+  const expected = process.platform === "win32"
+    ? ["a/b/readme.md", "a/readme.md", "readme.md"]
+    : ["README.md", "a/b/Readme.MD", "a/readme.md"];
+  assertEquals(caseInsensitive.sort(), expected);
+
+  assertEquals(await collect("**/*.txt", root), ["a/b/other.txt"]);
+});

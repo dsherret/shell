@@ -231,7 +231,7 @@ export class CapturingBufferWriter implements Writer {
 
   async write(p: Uint8Array) {
     const nWritten = await this.#innerWriter.write(p);
-    this.#buffer.writeSync(p.slice(0, nWritten));
+    this.#buffer.writeSync(nWritten === p.byteLength ? p : p.subarray(0, nWritten));
     return nWritten;
   }
 }
@@ -251,7 +251,7 @@ export class CapturingBufferWriterSync implements WriterSync {
 
   writeSync(p: Uint8Array) {
     const nWritten = this.#innerWriter.writeSync(p);
-    this.#buffer.writeSync(p.slice(0, nWritten));
+    this.#buffer.writeSync(nWritten === p.byteLength ? p : p.subarray(0, nWritten));
     return nWritten;
   }
 }
@@ -308,19 +308,31 @@ export class InheritStaticTextBypassWriter implements WriterSync {
 
   writeSync(p: Uint8Array): number {
     // line buffer the output so that we don't conflict with the progress bars
-    const index = p.findLastIndex((v) => v === lineFeedCharCode);
+    const index = p.lastIndexOf(lineFeedCharCode);
     if (index === -1) {
       this.#buffer.writeSync(p);
     } else {
-      // todo: seems inefficient
-      this.#buffer.writeSync(p.slice(0, index + 1));
-      this.flush();
-      this.#buffer.writeSync(p.slice(index + 1));
+      const lineEnd = index + 1;
+      const head = lineEnd === p.byteLength ? p : p.subarray(0, lineEnd);
+      if (this.#buffer.length === 0) {
+        staticText.withTempClear(() => {
+          writeAllSync(this.#innerWriter, head);
+        });
+      } else {
+        this.#buffer.writeSync(head);
+        this.flush();
+      }
+      if (lineEnd < p.byteLength) {
+        this.#buffer.writeSync(p.subarray(lineEnd));
+      }
     }
     return p.byteLength;
   }
 
   flush() {
+    if (this.#buffer.length === 0) {
+      return;
+    }
     const bytes = this.#buffer.bytes({ copy: false });
     staticText.withTempClear(() => {
       writeAllSync(this.#innerWriter, bytes);
@@ -1000,6 +1012,8 @@ export class PipeSequencePipe implements Reader, WriterSync {
   }
 }
 
+const PIPE_BUFFER_SIZE = 65536;
+
 export async function pipeReaderToWritable(
   reader: Reader,
   writable: WritableStream<Uint8Array>,
@@ -1008,9 +1022,9 @@ export async function pipeReaderToWritable(
   using abortedPromise = abortSignalToPromise(signal);
   const writer = writable.getWriter();
   const readOpts = { signal };
+  const buffer = new Uint8Array(PIPE_BUFFER_SIZE);
   try {
     while (!signal.aborted) {
-      const buffer = new Uint8Array(1024);
       let length: number | null | void;
       try {
         // pass `{ signal }` for readers that support cancellation (such as
@@ -1035,7 +1049,9 @@ export async function pipeReaderToWritable(
         continue;
       }
       try {
-        await writer.write(buffer.subarray(0, length));
+        // copy into an exact-sized chunk so reusing `buffer` cannot alias data
+        // queued by a downstream WritableStream
+        await writer.write(buffer.slice(0, length));
       } catch {
         // the other end stopped reading (ex. the process exited or closed its
         // stdin), which like a SIGPIPE isn't a failure of the pipe
