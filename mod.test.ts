@@ -4666,7 +4666,7 @@ Deno.test("$? tracks last exit status without leaking to env", async () => {
   assertEquals(await $`(exit 42); echo $?`.text(), "42");
   assertEquals(await $`false || echo $?`.text(), "1");
   assertEquals(await $`! false; echo $?`.text(), "0");
-  const envResult = await $`false; printenv ?`.noThrow().stdout("piped");
+  const envResult = await $`false; printenv ?`.env("?", undefined).noThrow().stdout("piped");
   assertEquals(envResult.code, 1);
 });
 
