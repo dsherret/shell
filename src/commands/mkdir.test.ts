@@ -20,6 +20,13 @@ Deno.test("test mkdir parse args", () => {
       paths: ["a", "b"],
     },
   );
+  assertEquals(
+    parseArgs([" spaced "]),
+    {
+      parents: false,
+      paths: [" spaced "],
+    },
+  );
   assertThrows(
     () => parseArgs(["--parents"]),
     Error,

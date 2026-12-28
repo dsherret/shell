@@ -25,6 +25,9 @@ async function executeCat(context: CommandContext) {
   const buf = new Uint8Array(1024);
 
   for (const path of flags.paths) {
+    if (context.signal.aborted) {
+      return context.signal.abortedExitCode ?? 124;
+    }
     if (path === "-") { // read from stdin
       if (typeof context.stdin === "object") { // stdin is a Reader
         while (!context.signal.aborted) {
@@ -32,13 +35,15 @@ async function executeCat(context: CommandContext) {
           if (!size || size === 0) {
             break;
           } else {
-            const maybePromise = context.stdout.write(buf.slice(0, size));
+            const maybePromise = context.stdout.writeAll(buf.slice(0, size));
             if (maybePromise instanceof Promise) {
               await maybePromise;
             }
           }
         }
-        exitCode = context.signal.abortedExitCode ?? 0;
+        if (context.signal.aborted) {
+          return context.signal.abortedExitCode ?? 124;
+        }
       } else {
         const _assertValue: "null" | "inherit" = context.stdin;
         throw new Error(`not supported. stdin was '${context.stdin}'`);
@@ -53,13 +58,15 @@ async function executeCat(context: CommandContext) {
           if (!size || size === 0) {
             break;
           } else {
-            const maybePromise = context.stdout.write(buf.slice(0, size));
+            const maybePromise = context.stdout.writeAll(buf.slice(0, size));
             if (maybePromise instanceof Promise) {
               await maybePromise;
             }
           }
         }
-        exitCode = context.signal.abortedExitCode ?? 0;
+        if (context.signal.aborted) {
+          return context.signal.abortedExitCode ?? 124;
+        }
       } catch (err) {
         const maybePromise = context.stderr.writeLine(`cat ${path}: ${errorToString(err)}`);
         if (maybePromise instanceof Promise) {

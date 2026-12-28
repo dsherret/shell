@@ -34,6 +34,15 @@ Deno.test("parse rm arguments", () => {
       paths: ["a"],
     },
   );
+  assertEquals(
+    parseArgs([" spaced "]),
+    {
+      recursive: false,
+      force: false,
+      dir: false,
+      paths: [" spaced "],
+    },
+  );
   assertThrows(
     () => parseArgs(["--recursive", "-f"]),
     Error,

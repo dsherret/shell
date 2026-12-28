@@ -42,7 +42,7 @@ export function parseArgs(args: string[]): PwdFlags {
     if (arg.arg === "L" && arg.kind === "ShortFlag") {
       logical = true;
     } else if (arg.arg === "P" && arg.kind == "ShortFlag") {
-      // ignore, this is the default
+      logical = false;
     } else if (arg.kind === "Arg") {
       // args are ignored by pwd
     } else {

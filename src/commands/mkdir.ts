@@ -51,7 +51,7 @@ export function parseArgs(args: string[]) {
       result.parents = true;
     } else {
       if (arg.kind !== "Arg") bailUnsupported(arg);
-      result.paths.push(arg.arg.trim()); // NOTE: rust version doesn't trim
+      result.paths.push(arg.arg);
     }
   }
   if (result.paths.length === 0) {

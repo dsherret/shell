@@ -5014,3 +5014,209 @@ Deno.test("printCommand still logs when tailDisplay has no active TTY streams", 
   assertEquals(await cmd.text(), "hello");
   assertEquals(logs, ["echo hello"]);
 });
+
+Deno.test("touch preserves existing file contents, updates mtime, and supports absolute paths", async () => {
+  await withTempDir(async (dir) => {
+    const file = dir.join("keep.txt");
+    file.writeSync("important data");
+    const past = new Date(Date.now() - 60_000);
+    await fs.promises.utimes(file.toString(), past, past);
+
+    await $`touch ${file}`;
+    assertEquals(file.readTextSync(), "important data");
+    const stat = await fs.promises.stat(file.toString());
+    assert(stat.mtimeMs > past.getTime() + 1000, "mtime should be updated");
+
+    const absNew = dir.join("abs-created.txt");
+    await $`touch ${absNew}`;
+    assertEquals(absNew.readTextSync(), "");
+
+    const subDir = dir.join("sub");
+    subDir.mkdirSync();
+    await $`touch ${subDir}`;
+    assert(subDir.isDirSync());
+
+    const emptyRes = await $`touch ""`.cwd(dir).noThrow().stderr("piped");
+    assertEquals(emptyRes.code, 1);
+    assertStringIncludes(emptyRes.stderr, "cannot touch ''");
+  });
+});
+
+Deno.test("cat handles partial writers and preserves non-zero exit code across operands", async () => {
+  await withTempDir(async (dir) => {
+    dir.join("ok.txt").writeSync("hello world");
+    // partial writer that accepts at most 2 bytes per writeSync call
+    const chunks: Uint8Array[] = [];
+    const partialWriter = {
+      writeSync(p: Uint8Array): number {
+        const n = Math.min(2, p.length);
+        chunks.push(p.slice(0, n));
+        return n;
+      },
+    };
+    await $`cat ok.txt`.cwd(dir).stdout(partialWriter);
+    const total = chunks.reduce((sum, c) => sum + c.length, 0);
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      combined.set(c, offset);
+      offset += c.length;
+    }
+    assertEquals(new TextDecoder().decode(combined), "hello world");
+
+    // missing file followed by existing file must still output existing file and exit 1
+    const res = await $`cat missing.txt ok.txt`.cwd(dir).noThrow().stdout("piped").stderr("piped");
+    assertEquals(res.code, 1);
+    assertEquals(res.stdout, "hello world");
+    assertStringIncludes(res.stderr, "missing.txt");
+  });
+});
+
+Deno.test("sleep sums multiple args, rejects trailing garbage, and handles already-aborted signal", async () => {
+  const start = performance.now();
+  await $`sleep 0.08 0.08`;
+  assert(performance.now() - start >= 140, "sleep should sum all operands");
+
+  const bad1 = await $`sleep 1abc`.noThrow().stderr("piped");
+  assertEquals(bad1.code, 1);
+  assertStringIncludes(bad1.stderr, "error parsing argument");
+
+  const bad2 = await $`sleep Infinity`.noThrow().stderr("piped");
+  assertEquals(bad2.code, 1);
+  assertStringIncludes(bad2.stderr, "error parsing argument");
+
+  const ac = new AbortController();
+  ac.abort();
+  const abortStart = performance.now();
+  const aborted = await $`sleep 60`.signal(ac.signal).noThrow();
+  assertEquals(aborted.code, 124);
+  assert(performance.now() - abortStart < 1000);
+});
+
+Deno.test("test follows symlinks for -f/-d/-e/-s and treats ENOTDIR as false", async () => {
+  await withTempDir(async (dir) => {
+    dir.join("file.txt").writeSync("abc");
+    dir.join("empty.txt").writeSync("");
+    dir.join("sub").mkdirSync();
+
+    // ENOTDIR returns exit code 1 (false), not 2 (error)
+    assertEquals(await $`test -e file.txt/child`.cwd(dir).code(), 1);
+    assertEquals(await $`test -f file.txt/child`.cwd(dir).code(), 1);
+    assertEquals(await $`test -L file.txt/child`.cwd(dir).code(), 1);
+
+    if (process.platform !== "win32") {
+      await fs.promises.symlink("file.txt", dir.join("link-file").toString());
+      await fs.promises.symlink("sub", dir.join("link-dir").toString());
+      await fs.promises.symlink("nonexistent", dir.join("broken-link").toString());
+      await fs.promises.symlink("loop", dir.join("loop").toString());
+
+      assertEquals(await $`test -f link-file`.cwd(dir).code(), 0);
+      assertEquals(await $`test -s link-file`.cwd(dir).code(), 0);
+      assertEquals(await $`test -d link-dir`.cwd(dir).code(), 0);
+      assertEquals(await $`test -e link-dir`.cwd(dir).code(), 0);
+      assertEquals(await $`test -e broken-link`.cwd(dir).code(), 1);
+      assertEquals(await $`test -L broken-link`.cwd(dir).code(), 0);
+      // cyclic symlink returns false (exit 1) for stat-based tests and true (exit 0) for -L
+      assertEquals(await $`test -e loop`.cwd(dir).code(), 1);
+      assertEquals(await $`test -f loop`.cwd(dir).code(), 1);
+      assertEquals(await $`test -d loop`.cwd(dir).code(), 1);
+      assertEquals(await $`test -s loop`.cwd(dir).code(), 1);
+      assertEquals(await $`test -L loop`.cwd(dir).code(), 0);
+    }
+  });
+});
+
+Deno.test("exit handles negative multiples of 256 and rejects non-integer suffixes", async () => {
+  assertEquals(await $`exit -256`.code(), 0);
+  assertEquals(await $`exit -257`.code(), 255);
+  assertEquals(await $`exit -512`.code(), 0);
+
+  const bad1 = await $`exit 1abc`.noThrow().stderr("piped");
+  assertEquals(bad1.code, 2);
+  assertStringIncludes(bad1.stderr, "numeric argument required");
+
+  const bad2 = await $`exit 1.5`.noThrow().stderr("piped");
+  assertEquals(bad2.code, 2);
+  assertStringIncludes(bad2.stderr, "numeric argument required");
+});
+
+Deno.test("mkdir and rm preserve leading spaces and rm validates all paths before deleting", async () => {
+  await withTempDir(async (dir) => {
+    await $`mkdir " leading"`.cwd(dir);
+    assert(dir.join(" leading").isDirSync());
+    await $`rm " leading"`.cwd(dir);
+    assertEquals(dir.join(" leading").existsSync(), false);
+
+    // if a later operand is invalid (root dir), earlier operands must not be deleted
+    const keepFile = dir.join("keep.txt");
+    keepFile.writeSync("keep");
+    const rootDir = path.parse(dir.toString()).root;
+    const res = await $`rm keep.txt ${rootDir}`.cwd(dir).noThrow().stderr("piped");
+    assertEquals(res.code, 1);
+    assertStringIncludes(res.stderr, "Cannot delete root directory");
+    assert(keepFile.existsSync());
+  });
+});
+
+Deno.test("cp and mv handle symlinked source and destination directories", {
+  ignore: process.platform === "win32",
+}, async () => {
+  await withTempDir(async (dir) => {
+    dir.join("real-src").mkdirSync();
+    dir.join("real-src/a.txt").writeSync("from-src");
+    dir.join("real-dst").mkdirSync();
+    await fs.promises.symlink("real-src", dir.join("src-link").toString());
+    await fs.promises.symlink("real-dst", dir.join("dst-link").toString());
+
+    // cp -r from symlinked directory copies its contents
+    await $`cp -r src-link copied`.cwd(dir);
+    assertEquals(dir.join("copied/a.txt").readTextSync(), "from-src");
+
+    // cp without -r from symlinked directory errors cleanly
+    assertStringIncludes(await getStdErr($`cp src-link copied2`.cwd(dir)), "source was a directory");
+
+    // cp and mv into symlinked directory place files inside the target dir instead of replacing the symlink
+    dir.join("one.txt").writeSync("1");
+    dir.join("two.txt").writeSync("2");
+    await $`cp one.txt dst-link`.cwd(dir);
+    assert((await fs.promises.lstat(dir.join("dst-link").toString())).isSymbolicLink());
+    assertEquals(dir.join("real-dst/one.txt").readTextSync(), "1");
+
+    await $`mv two.txt dst-link`.cwd(dir);
+    assert((await fs.promises.lstat(dir.join("dst-link").toString())).isSymbolicLink());
+    assertEquals(dir.join("real-dst/two.txt").readTextSync(), "2");
+    assertEquals(dir.join("two.txt").existsSync(), false);
+
+    // self-copy and copy-into-self via symlinks are rejected without data loss or infinite recursion
+    assertStringIncludes(await getStdErr($`cp -r src-link/. real-src`.cwd(dir)), "are the same file");
+    assertStringIncludes(await getStdErr($`cp -r real-src src-link`.cwd(dir)), "into itself");
+    assertEquals(dir.join("real-src/a.txt").readTextSync(), "from-src");
+
+    // copying a file symlink onto its target does not truncate the target
+    dir.join("orig.txt").writeSync("intact");
+    await fs.promises.symlink("orig.txt", dir.join("orig-link").toString());
+    assertStringIncludes(await getStdErr($`cp orig-link orig.txt`.cwd(dir)), "are the same file");
+    assertEquals(dir.join("orig.txt").readTextSync(), "intact");
+
+    // mv over a cyclic symlink replaces the symlink cleanly instead of failing with ELOOP
+    await fs.promises.symlink("loop", dir.join("loop").toString());
+    dir.join("replace.txt").writeSync("replaced");
+    await $`mv replace.txt loop`.cwd(dir);
+    assertEquals((await fs.promises.lstat(dir.join("loop").toString())).isSymbolicLink(), false);
+    assertEquals(dir.join("loop").readTextSync(), "replaced");
+  });
+});
+
+Deno.test("printenv preserves argument order and duplicates and export ignores empty names", async () => {
+  const res = await $`printenv B A B`.env("A", "1").env("B", "2").stdout("piped");
+  assertEquals(res.code, 0);
+  assertEquals(res.stdout, "2\n1\n2\n");
+
+  const protoRes = await $`printenv toString`.noThrow().stdout("piped");
+  assertEquals(protoRes.code, 1);
+  assertEquals(protoRes.stdout, "\n");
+
+  const exported = await $`export =bad GOOD=ok && printenv GOOD`.stdout("piped");
+  assertEquals(exported.code, 0);
+  assertEquals(exported.stdout, "ok\n");
+});

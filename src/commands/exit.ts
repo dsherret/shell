@@ -18,11 +18,10 @@ function parseArgs(args: string[]) {
   // no explicit code defaults to 1
   if (args.length === 0) return 1;
   if (args.length > 1) throw new Error("too many arguments");
-  const exitCode = parseInt(args[0], 10);
-  if (isNaN(exitCode)) throw new Error("numeric argument required.");
-  if (exitCode < 0) {
-    const code = -exitCode % 256;
-    return 256 - code;
+  const trimmed = args[0].trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) {
+    throw new Error("numeric argument required.");
   }
-  return exitCode % 256;
+  const mod = Number(BigInt(trimmed) % 256n);
+  return (mod + 256) % 256;
 }

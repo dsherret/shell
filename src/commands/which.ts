@@ -1,5 +1,5 @@
 import type { CommandContext } from "../commandHandler.ts";
-import { errorToString } from "../common.ts";
+import { errorToString, isWindows } from "../common.ts";
 import type { ExecuteResult } from "../result.ts";
 import { whichFromContext } from "../shell.ts";
 import { type ArgKind, parseArgKinds } from "./args.ts";
@@ -28,9 +28,20 @@ async function executeWhich(context: CommandContext): Promise<ExecuteResult> {
   if (flags.commandName == null) {
     return { code: 1 };
   }
+  const env = context.env;
+  let upperEnv: Record<string, string> | undefined;
   const path = await whichFromContext(flags.commandName, {
     getVar(key) {
-      return context.env[key];
+      if (isWindows) {
+        if (upperEnv == null) {
+          upperEnv = Object.create(null);
+          for (const [k, v] of Object.entries(env)) {
+            upperEnv![k.toUpperCase()] = v;
+          }
+        }
+        return upperEnv![key.toUpperCase()];
+      }
+      return Object.hasOwn(env, key) ? env[key] : undefined;
     },
   });
   if (path != null) {

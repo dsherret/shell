@@ -1,22 +1,35 @@
-import { join } from "node:path";
+import * as fs from "node:fs";
 import type { CommandContext } from "../commandHandler.ts";
-import { errorToString } from "../common.ts";
-import { create } from "../fsFile.ts";
+import { errorToString, resolvePath } from "../common.ts";
+import { open } from "../fsFile.ts";
 import { bailUnsupported, parseArgKinds } from "./args.ts";
 
 export async function touchCommand(context: CommandContext) {
   try {
-    await executetouch(context.args, context.cwd);
+    await executeTouch(context.args, context.cwd);
     return { code: 0 };
   } catch (err) {
     return context.error(`touch: ${errorToString(err)}`);
   }
 }
 
-async function executetouch(args: string[], cwd: string) {
+async function executeTouch(args: string[], cwd: string) {
   const flags = parseArgs(args);
-  for (const path of flags.paths) {
-    using _f = await create(join(cwd, path));
+  const now = new Date();
+  for (const filePath of flags.paths) {
+    if (filePath.length === 0) {
+      throw new Error("cannot touch '': no such file or directory");
+    }
+    const resolved = resolvePath(cwd, filePath);
+    try {
+      await fs.promises.utimes(resolved, now, now);
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+      // create without truncating so concurrent writers are preserved
+      using _f = await open(resolved, { write: true, create: true });
+    }
   }
 }
 

@@ -1,5 +1,5 @@
 import type { CommandContext } from "../commandHandler.ts";
-import { errorToString, resolvePath, safeLstat } from "../common.ts";
+import { errorToString, resolvePath, safeLstat, safeStat } from "../common.ts";
 import type { ExecuteResult } from "../result.ts";
 
 export async function testCommand(context: CommandContext): Promise<ExecuteResult> {
@@ -8,19 +8,19 @@ export async function testCommand(context: CommandContext): Promise<ExecuteResul
     let result: boolean;
     switch (testFlag) {
       case "-f":
-        result = (await safeLstat(testPath))?.isFile() ?? false;
+        result = (await safeStat(testPath))?.isFile() ?? false;
         break;
 
       case "-d":
-        result = (await safeLstat(testPath))?.isDirectory() ?? false;
+        result = (await safeStat(testPath))?.isDirectory() ?? false;
         break;
 
       case "-e":
-        result = (await safeLstat(testPath)) != null;
+        result = (await safeStat(testPath)) != null;
         break;
 
       case "-s":
-        result = ((await safeLstat(testPath))?.size ?? 0) > 0;
+        result = ((await safeStat(testPath))?.size ?? 0) > 0;
         break;
 
       case "-L":
