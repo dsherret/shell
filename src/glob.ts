@@ -27,10 +27,12 @@ interface ResolvedOptions {
   includeDirs: boolean;
 }
 
+const globEscapeChar = isWindows ? "`" : "\\";
+
 /**
  * Expands a glob pattern into matching filesystem entries.
  *
- * Segment conversion (`*`, `?`, `[...]`, and `**`) is delegated to
+ * Segment conversion (`*`, `?`, `[...]`, `{...}`, and `**`) is delegated to
  * `@std/path/glob-to-regexp`.
  */
 export async function* expandGlob(pattern: string, options: ExpandGlobOptions): AsyncGenerator<GlobEntry> {
@@ -54,8 +56,23 @@ export async function* expandGlob(pattern: string, options: ExpandGlobOptions): 
 
   // only treat `\` as a path separator on Windows — on POSIX it's part of a filename (and the glob escape char)
   const sepRe = isWindows ? /[/\\]/ : /\//;
-  const segments = remaining.split(sepRe).filter((s) => s.length > 0);
-  yield* walkSegments(startDir, segments, 0, opts);
+  const segments: string[] = [];
+  let globstarCount = 0;
+  let hasDotDot = false;
+  for (const part of remaining.split(sepRe)) {
+    if (part.length === 0) continue;
+    if (part === "..") {
+      hasDotDot = true;
+    }
+    // collapse consecutive `**` segments to avoid redundant traversal and duplicates
+    if (opts.globstar && part === "**") {
+      if (segments[segments.length - 1] === "**") continue;
+      globstarCount++;
+    }
+    segments.push(part);
+  }
+  const yielded = globstarCount > 1 || hasDotDot ? new Set<string>() : undefined;
+  yield* walkSegments(startDir, segments, 0, opts, yielded);
 }
 
 async function* walkSegments(
@@ -63,6 +80,7 @@ async function* walkSegments(
   segments: string[],
   index: number,
   opts: ResolvedOptions,
+  yielded: Set<string> | undefined,
 ): AsyncGenerator<GlobEntry> {
   if (index >= segments.length) {
     return;
@@ -71,62 +89,44 @@ async function* walkSegments(
   const isLast = index === segments.length - 1;
 
   if (segment === "**" && opts.globstar) {
-    // match zero segments — advance past the `**`
-    yield* walkSegments(dir, segments, index + 1, opts);
-    // match one or more — descend and re-match `**`
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const entryPath = nodePath.join(dir, entry.name);
-      if (await isDirectory(entry, entryPath, opts.followSymlinks)) {
-        yield* walkSegments(entryPath, segments, index, opts);
-      }
+    const ancestors = opts.followSymlinks ? await initAncestors(dir) : undefined;
+    if (isLast) {
+      yield* walkGlobstarAll(dir, opts, ancestors, yielded);
+    } else {
+      yield* walkGlobstar(dir, segments, index, opts, ancestors, yielded);
     }
     return;
   }
 
-  if (!hasGlobChar(segment)) {
-    const nextPath = nodePath.join(dir, segment);
-    // always stat (follow symlinks) for literal segments — otherwise intermediate symlinked
-    // directories (e.g. macOS `/var` → `/private/var`) would abort traversal.
-    let stat: fs.Stats | undefined;
-    try {
-      stat = await fs.promises.stat(nextPath);
-    } catch (err: any) {
-      if (err?.code !== "ENOENT" || !opts.caseInsensitive || isWindows) {
-        return;
-      }
-      // case-insensitive match requested on a case-sensitive fs — fall back to dir scan
-      let entries: fs.Dirent[];
+  if (!hasGlobSyntax(segment)) {
+    if (opts.caseInsensitive && !isWindows && hasCase(segment)) {
+      let entries: fs.Dirent[] | undefined;
       try {
         entries = await fs.promises.readdir(dir, { withFileTypes: true });
       } catch {
-        return;
+        // fall through to direct stat when the parent directory isn't readable
       }
-      const lowered = segment.toLowerCase();
-      for (const entry of entries) {
-        if (entry.name.toLowerCase() !== lowered) continue;
-        yield* yieldOrDescend(nodePath.join(dir, entry.name), entry, segments, index, isLast, opts);
+      if (entries != null) {
+        const lowered = segment.toLowerCase();
+        let matched = false;
+        for (const entry of entries) {
+          if (entry.name.toLowerCase() !== lowered) continue;
+          matched = true;
+          yield* statLiteralAndDescend(nodePath.join(dir, entry.name), segments, index, isLast, opts, yielded);
+        }
+        // fall through to direct stat when no readdir entry matched (e.g. macOS
+        // NFC/NFD Unicode normalization or unlisted autofs mount points)
+        if (matched) return;
       }
-      return;
     }
-    if (isLast) {
-      if (stat.isFile() || (stat.isDirectory() && opts.includeDirs)) {
-        yield { path: nextPath };
-      }
-    } else if (stat.isDirectory()) {
-      yield* walkSegments(nextPath, segments, index + 1, opts);
-    }
+    yield* statLiteralAndDescend(nodePath.join(dir, segment), segments, index, isLast, opts, yielded);
     return;
   }
 
   const regex = globToRegExp(segment, {
     caseInsensitive: opts.caseInsensitive,
     globstar: opts.globstar,
+    extended: false,
   });
   let entries: fs.Dirent[];
   try {
@@ -136,7 +136,115 @@ async function* walkSegments(
   }
   for (const entry of entries) {
     if (!regex.test(entry.name)) continue;
-    yield* yieldOrDescend(nodePath.join(dir, entry.name), entry, segments, index, isLast, opts);
+    yield* yieldOrDescend(nodePath.join(dir, entry.name), entry, segments, index, isLast, opts, yielded);
+  }
+}
+
+async function* walkGlobstar(
+  dir: string,
+  segments: string[],
+  index: number,
+  opts: ResolvedOptions,
+  ancestors: Set<string> | undefined,
+  yielded: Set<string> | undefined,
+): AsyncGenerator<GlobEntry> {
+  // match zero segments — advance past the `**`
+  yield* walkSegments(dir, segments, index + 1, opts, yielded);
+  // match one or more — descend and re-match `**`
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const entryPath = nodePath.join(dir, entry.name);
+    if (!(await isDirectory(entry, entryPath, opts.followSymlinks))) {
+      continue;
+    }
+    if (ancestors != null) {
+      const real = await tryRealpath(entryPath);
+      if (real == null || ancestors.has(real)) {
+        continue;
+      }
+      ancestors.add(real);
+      try {
+        yield* walkGlobstar(entryPath, segments, index, opts, ancestors, yielded);
+      } finally {
+        ancestors.delete(real);
+      }
+    } else {
+      yield* walkGlobstar(entryPath, segments, index, opts, undefined, yielded);
+    }
+  }
+}
+
+async function* walkGlobstarAll(
+  dir: string,
+  opts: ResolvedOptions,
+  ancestors: Set<string> | undefined,
+  yielded: Set<string> | undefined,
+): AsyncGenerator<GlobEntry> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const entryPath = nodePath.join(dir, entry.name);
+    const kind = await classifyEntry(entry, entryPath, opts.followSymlinks, true);
+    if (kind == null) continue;
+    if (kind.isFile || (kind.isDir && opts.includeDirs)) {
+      if (yielded == null || !yielded.has(entryPath)) {
+        yielded?.add(entryPath);
+        yield { path: entryPath };
+      }
+    }
+    if (kind.isDir) {
+      if (ancestors != null) {
+        const real = await tryRealpath(entryPath);
+        if (real == null || ancestors.has(real)) {
+          continue;
+        }
+        ancestors.add(real);
+        try {
+          yield* walkGlobstarAll(entryPath, opts, ancestors, yielded);
+        } finally {
+          ancestors.delete(real);
+        }
+      } else {
+        yield* walkGlobstarAll(entryPath, opts, undefined, yielded);
+      }
+    }
+  }
+}
+
+async function* statLiteralAndDescend(
+  nextPath: string,
+  segments: string[],
+  index: number,
+  isLast: boolean,
+  opts: ResolvedOptions,
+  yielded: Set<string> | undefined,
+): AsyncGenerator<GlobEntry> {
+  // always stat (follow symlinks) for literal segments — otherwise intermediate symlinked
+  // directories (e.g. macOS `/var` → `/private/var`) would abort traversal.
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(nextPath);
+  } catch {
+    return;
+  }
+  if (isLast) {
+    if (stat.isFile() || (stat.isDirectory() && opts.includeDirs)) {
+      if (yielded == null || !yielded.has(nextPath)) {
+        yielded?.add(nextPath);
+        yield { path: nextPath };
+      }
+    }
+  } else if (stat.isDirectory()) {
+    yield* walkSegments(nextPath, segments, index + 1, opts, yielded);
   }
 }
 
@@ -147,30 +255,45 @@ async function* yieldOrDescend(
   index: number,
   isLast: boolean,
   opts: ResolvedOptions,
+  yielded: Set<string> | undefined,
 ): AsyncGenerator<GlobEntry> {
+  const kind = await classifyEntry(entry, entryPath, opts.followSymlinks, isLast);
+  if (kind == null) return;
+  if (isLast) {
+    if (kind.isFile || (kind.isDir && opts.includeDirs)) {
+      if (yielded == null || !yielded.has(entryPath)) {
+        yielded?.add(entryPath);
+        yield { path: entryPath };
+      }
+    }
+  } else if (kind.isDir) {
+    yield* walkSegments(entryPath, segments, index + 1, opts, yielded);
+  }
+}
+
+async function classifyEntry(
+  entry: fs.Dirent,
+  entryPath: string,
+  followSymlinks: boolean,
+  isLast: boolean,
+): Promise<{ isFile: boolean; isDir: boolean } | undefined> {
   let isFile = entry.isFile();
   let isDir = entry.isDirectory();
   if (entry.isSymbolicLink()) {
-    if (opts.followSymlinks) {
+    if (followSymlinks) {
       try {
         const s = await fs.promises.stat(entryPath);
         isFile = s.isFile();
         isDir = s.isDirectory();
       } catch {
-        return;
+        return undefined;
       }
     } else if (isLast) {
       // report unresolved symlinks as files at the terminal position
       isFile = true;
     }
   }
-  if (isLast) {
-    if (isFile || (isDir && opts.includeDirs)) {
-      yield { path: entryPath };
-    }
-  } else if (isDir) {
-    yield* walkSegments(entryPath, segments, index + 1, opts);
-  }
+  return { isFile, isDir };
 }
 
 async function isDirectory(entry: fs.Dirent, entryPath: string, followSymlinks: boolean): Promise<boolean> {
@@ -185,10 +308,33 @@ async function isDirectory(entry: fs.Dirent, entryPath: string, followSymlinks: 
   return false;
 }
 
-function hasGlobChar(segment: string): boolean {
+async function initAncestors(dir: string): Promise<Set<string>> {
+  const ancestors = new Set<string>();
+  const real = await tryRealpath(dir);
+  if (real != null) {
+    ancestors.add(real);
+  }
+  return ancestors;
+}
+
+async function tryRealpath(targetPath: string): Promise<string | undefined> {
+  try {
+    return await fs.promises.realpath(targetPath);
+  } catch {
+    return undefined;
+  }
+}
+
+function hasCase(segment: string): boolean {
+  return segment.toLowerCase() !== segment.toUpperCase();
+}
+
+function hasGlobSyntax(segment: string): boolean {
   for (let i = 0; i < segment.length; i++) {
     const ch = segment[i];
-    if (ch === "*" || ch === "?" || ch === "[") return true;
+    if (ch === "*" || ch === "?" || ch === "[" || ch === "{" || ch === globEscapeChar) {
+      return true;
+    }
   }
   return false;
 }

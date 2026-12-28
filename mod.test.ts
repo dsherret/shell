@@ -4754,3 +4754,72 @@ Deno.test("trailing comment line does not trigger multi-line errexit", async () 
 # trailing comment`.text();
   assertEquals(out, "still-runs");
 });
+
+Deno.test("glob expansion works inside directories with glob metacharacters and quoted specials", async () => {
+  await withTempDir(async (tempDir) => {
+    const bracketDir = tempDir.join("[id]");
+    bracketDir.mkdirSync();
+    bracketDir.join("a.txt").writeSync("a\n");
+    bracketDir.join("b.txt").writeSync("b\n");
+    assertEquals(await $`echo *.txt`.cwd(bracketDir).text(), "a.txt b.txt");
+
+    // quoted extglob syntax and literal escape chars stay literal when combined with globs
+    bracketDir.join("+(a)1.txt").writeSync("");
+    bracketDir.join("aaa1.txt").writeSync("");
+    assertEquals(await $`echo "+(a)"*.txt`.cwd(bracketDir).text(), "+(a)1.txt");
+
+    // trailing `**` expands to files recursively
+    bracketDir.join("sub").mkdirSync();
+    bracketDir.join("sub/c.txt").writeSync("c\n");
+    const all = await $`echo **`.cwd(bracketDir).text();
+    assertStringIncludes(all, "a.txt");
+    assertStringIncludes(all, path.join("sub", "c.txt"));
+
+    // backticks stay literal across both quoted and unquoted variable expansions (important on Windows)
+    const tickDir = tempDir.join("ticks");
+    tickDir.mkdirSync();
+    tickDir.join("a`b1.txt").writeSync("");
+    tickDir.join("ab1.txt").writeSync("");
+    assertEquals(await $`echo 'a\`b'*.txt`.cwd(tickDir).text(), "a`b1.txt");
+    assertEquals(await $`echo $VAR*.txt`.cwd(tickDir).env("VAR", "a`b").text(), "a`b1.txt");
+
+    if (process.platform !== "win32") {
+      const backslashDir = tempDir.join("bs");
+      backslashDir.mkdirSync();
+      backslashDir.join("a\\b1.txt").writeSync("");
+      backslashDir.join("ab1.txt").writeSync("");
+      assertEquals(await $`echo 'a\\b'*.txt`.cwd(backslashDir).text(), "a\\b1.txt");
+
+      // backslashes in unquoted variable expansions must not re-enable `?` or `{a,b}` syntax
+      backslashDir.join("a\\?1.txt").writeSync("");
+      backslashDir.join("a\\x1.txt").writeSync("");
+      assertEquals(await $`echo $VAR*.txt`.cwd(backslashDir).env("VAR", "a\\?").text(), "a\\?1.txt");
+      backslashDir.join("a\\{x,y\\}1.txt").writeSync("");
+      backslashDir.join("a\\y1.txt").writeSync("");
+      assertEquals(await $`echo $VAR*.txt`.cwd(backslashDir).env("VAR", "a\\{x,y\\}").text(), "a\\{x,y\\}1.txt");
+
+      // quoted `*` adjacent to unquoted `*` stays literal when globstar is disabled
+      backslashDir.join("*foo.txt").writeSync("");
+      backslashDir.join("barfoo.txt").writeSync("");
+      assertEquals(await $`echo "*"*.txt`.cwd(backslashDir).globstar(false).text(), "*foo.txt");
+    }
+  });
+});
+
+Deno.test("shebang recursion limit, empty -S expansion, and aborted -S evaluation fail cleanly", async () => {
+  await withTempDir(async (tempDir) => {
+    tempDir.join("a.sh").writeSync("#!/usr/bin/env ./b.sh\n");
+    tempDir.join("b.sh").writeSync("#!/usr/bin/env ./a.sh\n");
+    const cycleRes = await $`./a.sh`.cwd(tempDir).noThrow().stderr("piped");
+    assertEquals(cycleRes.code, 126);
+    assertStringIncludes(cycleRes.stderr, "too many levels of shebang recursion");
+
+    tempDir.join("empty.sh").writeSync("#!/usr/bin/env -S $UNSET_SHEBANG_VAR\n");
+    const emptyRes = await $`./empty.sh`.cwd(tempDir).env("UNSET_SHEBANG_VAR", undefined).noThrow().stderr("piped");
+    assertEquals(emptyRes.code, 126);
+    assertStringIncludes(emptyRes.stderr, "invalid shebang");
+
+    tempDir.join("slow.sh").writeSync("#!/usr/bin/env -S $(sleep 60)\n");
+    assertEquals(await $`./slow.sh`.cwd(tempDir).timeout("50ms").code(), 124);
+  });
+});

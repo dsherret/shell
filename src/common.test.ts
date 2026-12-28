@@ -1,14 +1,18 @@
 import { assertEquals } from "@std/assert";
 import { Buffer } from "@std/io/buffer";
+import { createTempDir } from "@david/temp";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   abortSignalToPromise,
   delayToMs,
   errorToString,
   getExecutableShebang,
+  getExecutableShebangFromPath,
   resolvePath,
   TreeBox,
 } from "./common.ts";
+import type { Reader } from "./pipes.ts";
 
 Deno.test("should get delay value", () => {
   assertEquals(delayToMs(10), 10);
@@ -151,4 +155,52 @@ Deno.test("abortSignalToPromise resolves immediately for an already-aborted sign
   controller.abort();
   using aborted = abortSignalToPromise(controller.signal);
   await aborted.promise;
+});
+
+Deno.test("getExecutableShebang handles partial reads and long multi-chunk lines", async () => {
+  const longArg = "x".repeat(2500);
+  const full = `#!/usr/bin/env -S deno run --flag=${longArg}\nconsole.log(1);\n`;
+  const encoded = new TextEncoder().encode(full);
+
+  // chunked reader yielding at most 3 bytes per read exercises both partial
+  // header reads (< 15 bytes) and multi-chunk line assembly
+  let offset = 0;
+  const chunkedReader: Reader = {
+    read(p: Uint8Array): Promise<number | null> {
+      if (offset >= encoded.length) {
+        return Promise.resolve(null);
+      }
+      const n = Math.min(3, p.length, encoded.length - offset);
+      p.set(encoded.subarray(offset, offset + n));
+      offset += n;
+      return Promise.resolve(n);
+    },
+  };
+
+  assertEquals(await getExecutableShebang(chunkedReader), {
+    stringSplit: true,
+    command: `deno run --flag=${longArg}`,
+  });
+
+  // also exercise >1024-byte single-line reads from a standard Buffer
+  assertEquals(await getExecutableShebang(new Buffer(encoded)), {
+    stringSplit: true,
+    command: `deno run --flag=${longArg}`,
+  });
+});
+
+Deno.test("getExecutableShebangFromPath returns undefined on execute-only files and directories", async () => {
+  await using tempDir = await createTempDir();
+  // directories return undefined rather than throwing EISDIR
+  assertEquals(await getExecutableShebangFromPath(tempDir.path.toString()), undefined);
+
+  if (process.platform === "win32" || process.getuid?.() === 0) return;
+  const filePath = path.join(tempDir.path.toString(), "exec-only");
+  fs.writeFileSync(filePath, "#!/usr/bin/env deno\n");
+  fs.chmodSync(filePath, 0o111);
+  try {
+    assertEquals(await getExecutableShebangFromPath(filePath), undefined);
+  } finally {
+    fs.chmodSync(filePath, 0o644);
+  }
 });
