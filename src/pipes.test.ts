@@ -517,3 +517,38 @@ Deno.test("PipeSequencePipe ignores zero-byte writes and returns null on reads a
   // subsequent reads after close must return null rather than throwing
   assertEquals(await pipe.read(buf), null);
 });
+
+Deno.test("TailMaxLines callback sanitizes non-finite, negative, and fractional values", () => {
+  using fixture = createTailFixture({ rows: 20, columns: 60 });
+  let returned = NaN;
+  using writer = new InheritTailWriter(new Buffer(), {
+    maxLines: () => returned,
+    isTty: true,
+    renderer: fixture.renderer,
+  });
+  for (let i = 1; i <= 10; i++) {
+    writer.writeSync(encoder.encode(`line-${i}\n`));
+  }
+  // NaN falls back to default (5)
+  assertEquals(writer.tailLines.length, 5);
+  returned = Infinity;
+  assertEquals(writer.tailLines.length, 5);
+  returned = 2.9;
+  assertEquals(writer.tailLines.length, 2);
+  returned = -5;
+  assertEquals(writer.tailLines.length, 1);
+});
+
+Deno.test("InheritTailWriter flushes incomplete trailing UTF-8 sequence on error finalize", () => {
+  using fixture = createTailFixture({ rows: 20, columns: 60 });
+  using writer = new InheritTailWriter(new Buffer(), {
+    maxLines: 3,
+    isTty: true,
+    renderer: fixture.renderer,
+  });
+  // incomplete leading UTF-8 bytes of a 3-byte sequence without a trailing newline
+  writer.writeSync(new Uint8Array([0x61, 0x62, 0xe2, 0x82]));
+  writer.finalizeForError();
+  const out = fixture.flushPlain();
+  assertStringIncludes(out, "ab\uFFFD");
+});

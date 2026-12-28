@@ -473,7 +473,13 @@ type ResolvedHeaderFn = (ctx: { size: ConsoleSize | undefined }) => string;
 /** Normalize a user-provided `TailMaxLines` (number / percentage / callback)
  * into a single function the renderer can call without dispatching on type. */
 function makeMaxLinesResolver(value: TailMaxLines): ResolvedMaxLinesFn {
-  if (typeof value === "function") return value;
+  if (typeof value === "function") {
+    return (ctx) => {
+      const n = value(ctx);
+      if (!Number.isFinite(n)) return DEFAULT_INHERIT_TAIL_LINES;
+      return Math.max(1, Math.floor(n));
+    };
+  }
   if (typeof value === "number") {
     // reject NaN/Infinity early — they propagate into the ring-buffer
     // capacity (`new Array(NaN)` throws RangeError) and into takeLast,
@@ -806,6 +812,7 @@ export class InheritTailWriter implements WriterSync, Disposable {
     if (this.#finalized) return;
     this.#finalized = true;
     const trailing: string[] = [];
+    this.#pending += this.#decoder.decode();
     if (this.#pending.length > 0) {
       trailing.push(stripTrailingCR(this.#pending));
       this.#pending = "";
@@ -828,6 +835,7 @@ export class InheritTailWriter implements WriterSync, Disposable {
     if (this.#finalized) return;
     this.#finalized = true;
     const trailing: string[] = [];
+    this.#pending += this.#decoder.decode();
     if (this.#pending.length > 0) {
       trailing.push(stripTrailingCR(this.#pending));
       this.#pending = "";
@@ -840,7 +848,7 @@ function stripTrailingCR(line: string): string {
   return line.endsWith("\r") ? line.slice(0, -1) : line;
 }
 
-function isStderrTty(): boolean {
+export function isStderrTty(): boolean {
   return Boolean((process.stderr as { isTTY?: boolean }).isTTY);
 }
 

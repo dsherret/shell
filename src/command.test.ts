@@ -116,3 +116,21 @@ Deno.test("buildEnv handles case-insensitive overrides and unsets", () => {
   );
   assertEquals(caseSensitive, { Path: "/old", FOO: "keep-me", path: "/new" });
 });
+
+Deno.test("redirect scanner ignores comments and resets redirect across newlines", () => {
+  // apostrophe and redirect chars inside a comment must not poison later lines
+  const s1 = createRedirectScanner();
+  assertEquals(s1.scan("# don't redirect > here\ncat < "), "<");
+
+  // comment after a semicolon or command starts at word boundary
+  const s2 = createRedirectScanner();
+  assertEquals(s2.scan("echo ok; # isn't a quote\necho hi > "), ">");
+
+  // `#` mid-word is not a comment, so quotes/redirects after it still work normally
+  const s3 = createRedirectScanner();
+  assertEquals(s3.scan("echo foo#bar > "), ">");
+
+  // redirect char inside a comment does not carry onto the next line
+  const s4 = createRedirectScanner();
+  assertEquals(s4.scan("# comment > \n"), undefined);
+});

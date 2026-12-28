@@ -4823,3 +4823,194 @@ Deno.test("shebang recursion limit, empty -S expansion, and aborted -S evaluatio
     assertEquals(await $`./slow.sh`.cwd(tempDir).timeout("50ms").code(), 124);
   });
 });
+
+Deno.test("captureCombined keeps stdout, stderr, and combined distinct", async () => {
+  const result = await $`deno eval -q 'console.log("out"); console.error("err");'`.captureCombined();
+  assertEquals(result.stdout, "out\n");
+  assertEquals(result.stderr, "err\n");
+  assertStringIncludes(result.combined, "out");
+  assertStringIncludes(result.combined, "err");
+});
+
+Deno.test("CommandResult and ShellError respect encoding, memoize empty/null, and preserve errorTail labels", async () => {
+  // latin1 bytes (0xe9 = é) decoded via .encoding("latin1") on stdout, combined, and ShellError
+  const latin1Script = "await Deno.stdout.write(new Uint8Array([0x63, 0x61, 0x66, 0xe9, 0x0a]));";
+  const okRes = await $`deno eval ${latin1Script}`.encoding("latin1").captureCombined();
+  assertEquals(okRes.stdout, "café\n");
+  assertEquals(okRes.combined, "café\n");
+
+  const failRes = await assertRejects(
+    async () => {
+      await $`deno eval ${latin1Script + " Deno.exit(1);"}`.encoding("latin1").stdout("null").errorTail();
+    },
+    ShellError,
+  );
+  assertEquals(failRes.stdout, "café\n");
+  assertStringIncludes(failRes.message, "café");
+
+  // empty output and JSON null memoize cleanly on repeated access
+  const emptyRes = await $`true`.stdout("piped");
+  assertEquals(emptyRes.stdout, "");
+  assertEquals(emptyRes.stdout, "");
+  const nullJsonRes = await $`echo null`.stdout("piped");
+  assertEquals(nullJsonRes.stdoutJson, null);
+  assertEquals(nullJsonRes.stdoutJson, null);
+
+  // non-combined errorTail with identical stdout and stderr still keeps stream labels
+  const sameErr = await assertRejects(
+    async () => {
+      await $`deno eval 'console.log("same"); console.error("same"); Deno.exit(1);'`
+        .stdout("null")
+        .stderr("null")
+        .errorTail();
+    },
+    ShellError,
+  );
+  assertStringIncludes(sameErr.message, "stderr:\nsame");
+  assertStringIncludes(sameErr.message, "stdout:\nsame");
+
+  // combined errorTail with stdout disabled leaves err.stdout empty
+  const stderrOnly = await assertRejects(
+    async () => {
+      await $`deno eval 'console.log("out"); console.error("err"); Deno.exit(1);'`
+        .stdout("null")
+        .stderr("null")
+        .errorTail({ combined: true, stdout: false });
+    },
+    ShellError,
+  );
+  assertEquals(stderrOnly.stdout, "");
+  assertStringIncludes(stderrOnly.stderr, "err");
+});
+
+Deno.test("Uint8Array output redirect resets position on re-spawn and reports buffer length on overflow", async () => {
+  const buf = new Uint8Array(4);
+  const cmd = $`echo hi > ${buf}`;
+  await cmd;
+  assertEquals(new TextDecoder().decode(buf.subarray(0, 3)), "hi\n");
+  // second spawn must overwrite from position 0 instead of overflowing
+  buf.fill(0);
+  await cmd;
+  assertEquals(new TextDecoder().decode(buf.subarray(0, 3)), "hi\n");
+
+  const small = new Uint8Array(2);
+  const errRes = await $`echo hello > ${small}`.noThrow().stderr("piped");
+  assertEquals(errRes.code, 1);
+  assertStringIncludes(errRes.stderr, "(length: 2)");
+});
+
+Deno.test("linesIter defers spawn, runs async beforeCommand, respects encoding, and cleans up on stream error", async () => {
+  let hookCalls = 0;
+  const cmd = $`printenv GREETING`.beforeCommand(async (builder) => {
+    await Promise.resolve();
+    hookCalls++;
+    return builder.env("GREETING", "hello");
+  });
+  // creating the iterator does not spawn until iterated
+  const unused = cmd.linesIter();
+  assertEquals(hookCalls, 0);
+  await unused.return?.();
+  assertEquals(hookCalls, 0);
+
+  const lines: string[] = [];
+  for await (const line of cmd.linesIter()) {
+    lines.push(line);
+  }
+  assertEquals(hookCalls, 1);
+  assertEquals(lines, ["hello"]);
+
+  // respects .encoding(...)
+  const latin1Lines: string[] = [];
+  const latin1Cmd = $`deno eval 'await Deno.stdout.write(new Uint8Array([0x63, 0x61, 0x66, 0xe9, 0x0a]));'`
+    .encoding("latin1");
+  for await (const line of latin1Cmd.linesIter()) {
+    latin1Lines.push(line);
+  }
+  assertEquals(latin1Lines, ["café"]);
+
+  // invalid encoding fails before spawning without leaking a child process
+  await assertRejects(
+    async () => {
+      for await (const _line of $`sleep 60`.encoding("not-a-valid-encoding").linesIter()) {
+        // unreachable
+      }
+    },
+    RangeError,
+  );
+
+  // stream acquisition failure (captureCombined) kills and reaps the child cleanly
+  await assertRejects(
+    async () => {
+      for await (const _line of $`sleep 60`.captureCombined().linesIter()) {
+        // unreachable
+      }
+    },
+    Error,
+    "No pipe available",
+  );
+});
+
+Deno.test("pipe supports async beforeCommand hooks and propagates downstream signal to upstream", async () => {
+  const upstream = $`printenv VAL`.beforeCommand(async (b) => {
+    await Promise.resolve();
+    return b.env("VAL", "piped-async");
+  });
+  assertEquals(await upstream.pipe($`cat`).text(), "piped-async");
+
+  const started = Promise.withResolvers<void>();
+  const upstreamSignals: Signal[] = [];
+  const $local = mk$(new CommandBuilder().registerCommand("wait-sig", async (ctx) => {
+    started.resolve();
+    if (ctx.signal.aborted) {
+      return { code: 124 };
+    }
+    const done = Promise.withResolvers<void>();
+    ctx.signal.addListener((sig) => {
+      upstreamSignals.push(sig);
+      done.resolve();
+    });
+    await done.promise;
+    return { code: 124 };
+  }));
+  const controller = new KillController();
+  const child = $local`wait-sig`.pipe($`cat`).signal(controller.signal).noThrow().spawn();
+  await started.promise;
+  controller.kill("SIGINT");
+  const res = await child;
+  assertEquals(res.code, 124);
+  // SIGINT proves the linked signal forwarded the exact downstream signal rather
+  // than falling back to streamReader.cancel()'s default SIGTERM
+  assertEquals(upstreamSignals[0], "SIGINT");
+});
+
+Deno.test("beforeCommandSync can add async beforeCommand hooks and beforeCommand unwraps { commandBuilder }", async () => {
+  const syncAddsAsync = $`printenv ADDED`
+    .beforeCommandSync((b) =>
+      b.beforeCommand(async (inner) => {
+        await Promise.resolve();
+        return inner.env("ADDED", "from-sync-added-async");
+      })
+    );
+  assertEquals(await syncAddsAsync.text(), "from-sync-added-async");
+  assertThrows(
+    () => syncAddsAsync.spawn(),
+    Error,
+    ".spawn() cannot be used when .beforeCommand() hooks are registered",
+  );
+
+  const out2 = await $`echo placeholder`
+    .beforeCommand(async () => {
+      await Promise.resolve();
+      return { commandBuilder: new CommandBuilder().command("echo replaced").stdout("piped") };
+    })
+    .text();
+  assertEquals(out2, "replaced");
+});
+
+Deno.test("printCommand still logs when tailDisplay has no active TTY streams", async () => {
+  const logs: string[] = [];
+  const cmd = $`echo hello`.printCommand().tailDisplay().quiet();
+  cmd.setPrintCommandLogger((...args) => logs.push(args.join(" ")));
+  assertEquals(await cmd.text(), "hello");
+  assertEquals(logs, ["echo hello"]);
+});

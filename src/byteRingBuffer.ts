@@ -17,6 +17,9 @@ export class ByteRingBuffer {
   #head = 0;
 
   constructor(capacity: number) {
+    if (!Number.isFinite(capacity)) {
+      throw new RangeError(`Invalid ByteRingBuffer capacity: ${capacity}`);
+    }
     this.capacity = Math.max(1, Math.floor(capacity));
     this.#buffer = new Uint8Array(this.capacity);
   }

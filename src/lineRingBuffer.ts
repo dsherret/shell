@@ -10,7 +10,10 @@ export class LineRingBuffer implements Iterable<string> {
   #head = 0;
 
   constructor(capacity: number) {
-    this.capacity = Math.max(1, capacity);
+    if (!Number.isFinite(capacity)) {
+      throw new RangeError(`Invalid LineRingBuffer capacity: ${capacity}`);
+    }
+    this.capacity = Math.max(1, Math.floor(capacity));
     this.#buffer = new Array(this.capacity);
   }
 
@@ -34,7 +37,8 @@ export class LineRingBuffer implements Iterable<string> {
 
   /** Iterate the last `n` retained items, oldest first. */
   *takeLast(n: number): IterableIterator<string> {
-    const count = Math.min(Math.max(0, n), this.#size);
+    if (Number.isNaN(n) || n <= 0) return;
+    const count = n === Infinity ? this.#size : Math.min(Math.floor(n), this.#size);
     const start = (this.#head - count + this.capacity) % this.capacity;
     for (let i = 0; i < count; i++) {
       yield this.#buffer[(start + i) % this.capacity];
