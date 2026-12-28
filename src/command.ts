@@ -1483,6 +1483,7 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
         stdout,
         stderr,
         env: buildEnv(state.env, state.clearEnv),
+        unsetEnvVars: getUnsetEnvVars(state.env),
         commands: state.commands,
         cwd: state.cwd ?? process.cwd(),
         exportEnv: state.exportEnv,
@@ -2424,16 +2425,52 @@ function resolveTailWriterOptions(
   };
 }
 
-function buildEnv(env: Record<string, string | undefined>, clearEnv: boolean) {
-  const result = clearEnv ? {} : getRealEnvVars();
+export function buildEnv(
+  env: Record<string, string | undefined>,
+  clearEnv: boolean,
+  caseInsensitive = isWindows,
+  baseEnv?: Record<string, string>,
+) {
+  const result = clearEnv ? {} : baseEnv ? { ...baseEnv } : getRealEnvVars();
+  let upperToKey: Map<string, string> | undefined;
+  if (caseInsensitive) {
+    upperToKey = new Map();
+    for (const key of Object.keys(result)) {
+      upperToKey.set(key.toUpperCase(), key);
+    }
+  }
   for (const [key, value] of Object.entries(env)) {
-    if (value == null) {
+    if (upperToKey != null) {
+      const upper = key.toUpperCase();
+      const existing = upperToKey.get(upper);
+      if (existing != null && existing !== key) {
+        delete result[existing];
+      }
+      if (value == null) {
+        delete result[key];
+        upperToKey.delete(upper);
+      } else {
+        result[key] = value;
+        upperToKey.set(upper, key);
+      }
+    } else if (value == null) {
       delete result[key];
     } else {
       result[key] = value;
     }
   }
   return result;
+}
+
+function getUnsetEnvVars(env: Record<string, string | undefined>): string[] | undefined {
+  let unset: string[] | undefined;
+  for (const [key, value] of Object.entries(env)) {
+    if (value == null) {
+      unset ??= [];
+      unset.push(key);
+    }
+  }
+  return unset;
 }
 
 /** Escapes a single argument for safe interpolation into a shell command. */

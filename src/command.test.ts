@@ -1,5 +1,6 @@
 import { assertEquals } from "@std/assert";
 import {
+  buildEnv,
   CommandBuilder,
   createRedirectScanner,
   escapeArg,
@@ -96,4 +97,22 @@ Deno.test("linkInterpolatedCommandSignals leaves a non-aborted signal alone", ()
   assertEquals(signal.aborted, false);
   assertEquals(getAbortedSignal(signal), undefined);
   linked.unsubscribe();
+});
+
+Deno.test("buildEnv handles case-insensitive overrides and unsets", () => {
+  const env = buildEnv(
+    { path: "/new", foo: undefined, bar: "1", BAR: "2" },
+    false,
+    true,
+    { Path: "/old", FOO: "remove-me", Keep: "yes" },
+  );
+  assertEquals(env, { Keep: "yes", path: "/new", BAR: "2" });
+
+  const caseSensitive = buildEnv(
+    { path: "/new", foo: undefined },
+    false,
+    false,
+    { Path: "/old", FOO: "keep-me" },
+  );
+  assertEquals(caseSensitive, { Path: "/old", FOO: "keep-me", path: "/new" });
 });

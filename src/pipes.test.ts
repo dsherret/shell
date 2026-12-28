@@ -7,6 +7,7 @@ import {
   formatTailHeader,
   InheritStaticTextBypassWriter,
   InheritTailWriter,
+  PipeSequencePipe,
   TailRenderer,
 } from "./pipes.ts";
 
@@ -498,4 +499,21 @@ Deno.test("success scrollback with verbatim header shows the user's text, not 'R
   // verbatim wins on success scrollback too — no `Ran ` framing
   assertStringIncludes(out, "custom-step");
   assertEquals(out.includes("Ran custom-step"), false);
+});
+
+Deno.test("PipeSequencePipe ignores zero-byte writes and returns null on reads after close", async () => {
+  const pipe = new PipeSequencePipe();
+  const buf = new Uint8Array(16);
+  const pendingRead = pipe.read(buf);
+  // a zero-byte write must not wake the pending reader with EOF
+  assertEquals(pipe.writeSync(new Uint8Array(0)), 0);
+  pipe.writeSync(encoder.encode("hi"));
+  assertEquals(await pendingRead, 2);
+  assertEquals(decoder.decode(buf.subarray(0, 2)), "hi");
+
+  const pendingEof = pipe.read(buf);
+  pipe.close();
+  assertEquals(await pendingEof, null);
+  // subsequent reads after close must return null rather than throwing
+  assertEquals(await pipe.read(buf), null);
 });

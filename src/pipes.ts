@@ -951,11 +951,16 @@ export class PipeSequencePipe implements Reader, WriterSync {
   #closed = false;
 
   close() {
-    this.#readListener?.();
     this.#closed = true;
+    const listener = this.#readListener;
+    this.#readListener = undefined;
+    listener?.();
   }
 
   writeSync(p: Uint8Array): number {
+    if (p.length === 0) {
+      return 0;
+    }
     const value = this.#inner.writeSync(p);
     if (this.#readListener !== undefined) {
       const listener = this.#readListener;
