@@ -9,7 +9,8 @@ export const isWindows: boolean = process.platform === "win32";
 /** A snapshot of `process.env` with `undefined` values filtered out. */
 export function getRealEnvVars(): Record<string, string> {
   const result: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const key of Object.keys(process.env)) {
+    const value = process.env[key];
     if (value !== undefined) {
       result[key] = value;
     }

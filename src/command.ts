@@ -131,25 +131,25 @@ interface CommandBuilderState {
     | Box<Reader | ReadableStream<Uint8Array> | "consumed">
     | Deferred<ReadableStream<Uint8Array> | Reader | DeferredStdinResource>;
   combinedStdoutStderr: boolean;
-  stdout: ShellPipeWriterKindWithOptions;
-  stderr: ShellPipeWriterKindWithOptions;
-  tailDisplay: false | TailDisplayOptions;
-  errorTail: false | ErrorTailOptions;
-  noThrow: boolean | number[];
-  env: Record<string, string | undefined>;
-  commands: Record<string, CommandHandler>;
+  stdout: Readonly<ShellPipeWriterKindWithOptions>;
+  stderr: Readonly<ShellPipeWriterKindWithOptions>;
+  tailDisplay: false | Readonly<TailDisplayOptions>;
+  errorTail: false | Readonly<ErrorTailOptions>;
+  noThrow: boolean | readonly number[];
+  env: Readonly<Record<string, string | undefined>>;
+  commands: Readonly<Record<string, CommandHandler>>;
   cwd: string | undefined;
   clearEnv: boolean;
   exportEnv: boolean;
   printCommand: boolean;
   printCommandLogger: LoggerTreeBox;
   timeout: number | undefined;
-  signals: (KillSignal | AbortSignal)[] | undefined;
+  signals: readonly (KillSignal | AbortSignal)[] | undefined;
   processTracker: ProcessTracker | undefined;
   encoding: string | undefined;
-  shellOptions: Partial<ShellOptionsState>;
-  beforeCommand: BeforeCommandCallback[] | undefined;
-  beforeCommandSync: BeforeCommandSyncCallback[] | undefined;
+  shellOptions: Readonly<Partial<ShellOptionsState>>;
+  beforeCommand: readonly BeforeCommandCallback[] | undefined;
+  beforeCommandSync: readonly BeforeCommandSyncCallback[] | undefined;
 }
 
 /** Synchronous variant of {@link BeforeCommandCallback}. Receives the current
@@ -192,30 +192,42 @@ export type BeforeCommandCallback = (
   | Promise<void>;
 
 const textDecoder = new TextDecoder();
-const builtInCommands: Record<string, CommandHandler> = {
-  cd: cdCommand,
-  printenv: printEnvCommand,
-  echo: echoCommand,
-  cat: catCommand,
-  exit: exitCommand,
-  export: exportCommand,
-  set: setCommand,
-  shopt: shoptCommand,
-  sleep: sleepCommand,
-  test: testCommand,
-  rm: rmCommand,
-  mkdir: mkdirCommand,
-  cp: cpCommand,
-  mv: mvCommand,
-  pwd: pwdCommand,
-  touch: touchCommand,
-  true: () => ({ code: 0 }),
-  false: () => ({ code: 1 }),
-  // POSIX null command: discards its arguments and always exits 0
-  ":": () => ({ code: 0 }),
-  unset: unsetCommand,
-  which: whichCommand,
-};
+const textEncoder = new TextEncoder();
+const defaultInheritWriter: Readonly<ShellPipeWriterKindWithOptions> = Object.freeze({
+  kind: "inherit",
+});
+const emptyEnv: Readonly<Record<string, string | undefined>> = Object.freeze({});
+const emptyShellOptions: Readonly<Partial<ShellOptionsState>> = Object.freeze({});
+const builtInCommands: Readonly<Record<string, CommandHandler>> = Object.freeze(
+  Object.assign(Object.create(null), {
+    cd: cdCommand,
+    printenv: printEnvCommand,
+    echo: echoCommand,
+    cat: catCommand,
+    exit: exitCommand,
+    export: exportCommand,
+    set: setCommand,
+    shopt: shoptCommand,
+    sleep: sleepCommand,
+    test: testCommand,
+    rm: rmCommand,
+    mkdir: mkdirCommand,
+    cp: cpCommand,
+    mv: mvCommand,
+    pwd: pwdCommand,
+    touch: touchCommand,
+    true: () => ({ code: 0 }),
+    false: () => ({ code: 1 }),
+    // POSIX null command: discards its arguments and always exits 0
+    ":": () => ({ code: 0 }),
+    unset: unsetCommand,
+    which: whichCommand,
+  }),
+);
+
+// handoff slot so internal clones bypass creating and discarding default state
+// while keeping `new CommandBuilder()` a zero-arg public constructor
+let nextBuilderState: Readonly<CommandBuilderState> | undefined;
 
 /** @internal */
 export const getRegisteredCommandNamesSymbol: unique symbol = Symbol();
@@ -233,7 +245,7 @@ let commandBuilderWithSignal: (builder: CommandBuilder, signal: KillSignal) => C
 // throwing when any are registered (the child is wrapped because it's itself
 // a promise and would otherwise be awaited by the caller's `await`)
 let spawnCommandBuilderAsync: (builder: CommandBuilder) => Promise<{ child: CommandChild }>;
-let resolveCommandBuilderState: (builder: CommandBuilder) => Promise<CommandBuilderState>;
+let resolveCommandBuilderState: (builder: CommandBuilder) => Promise<Readonly<CommandBuilderState>>;
 // reads back the signal that caused an abort from the private state, assigned
 // in KillSignal's static block so it can reach the private member
 let getAbortedSignalOf: (signal: KillSignal) => Signal | undefined;
@@ -280,79 +292,41 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
     resolveCommandBuilderState = (builder) => builder.#resolveStateForSpawn();
   }
 
-  #state: Readonly<CommandBuilderState> = {
-    command: undefined,
-    combinedStdoutStderr: false,
-    stdin: "inherit",
-    stdout: {
-      kind: "inherit",
-    },
-    stderr: {
-      kind: "inherit",
-    },
-    tailDisplay: false,
-    errorTail: false,
-    noThrow: false,
-    env: {},
-    cwd: undefined,
-    commands: { ...builtInCommands },
-    clearEnv: false,
-    exportEnv: false,
-    printCommand: false,
-    printCommandLogger: new LoggerTreeBox(
-      // deno-lint-ignore no-console
-      (cmd) => console.error(colors.white(">"), colors.blue(cmd)),
-    ),
-    timeout: undefined,
-    signals: undefined,
-    processTracker: undefined,
-    encoding: undefined,
-    shellOptions: {},
-    beforeCommand: undefined,
-    beforeCommandSync: undefined,
-  };
+  #state: Readonly<CommandBuilderState>;
+
+  constructor() {
+    if (nextBuilderState !== undefined) {
+      this.#state = nextBuilderState;
+      nextBuilderState = undefined;
+    } else {
+      this.#state = createDefaultCommandBuilderState();
+    }
+  }
+
+  static #fromState(state: Readonly<CommandBuilderState>): CommandBuilder {
+    nextBuilderState = state;
+    try {
+      return new CommandBuilder();
+    } finally {
+      nextBuilderState = undefined;
+    }
+  }
 
   #getClonedState(): CommandBuilderState {
-    const state = this.#state;
+    // sub-objects (`commands`, `env`, `shellOptions`, `stdout`, `stderr`, etc.)
+    // are immutable and replaced copy-on-write by the methods that modify them;
+    // `printCommandLogger` creates a child node so `setPrintCommandLogger()`
+    // mutations propagate only downward
     return {
-      // be explicit here in order to evaluate each property on a case by case basis
-      command: state.command,
-      combinedStdoutStderr: state.combinedStdoutStderr,
-      stdin: state.stdin,
-      stdout: {
-        kind: state.stdout.kind,
-        options: state.stdout.options,
-      },
-      stderr: {
-        kind: state.stderr.kind,
-        options: state.stderr.options,
-      },
-      tailDisplay: state.tailDisplay === false ? false : { ...state.tailDisplay },
-      errorTail: state.errorTail === false ? false : { ...state.errorTail },
-      noThrow: state.noThrow instanceof Array ? [...state.noThrow] : state.noThrow,
-      env: { ...state.env },
-      cwd: state.cwd,
-      commands: { ...state.commands },
-      clearEnv: state.clearEnv,
-      exportEnv: state.exportEnv,
-      printCommand: state.printCommand,
-      printCommandLogger: state.printCommandLogger.createChild(),
-      timeout: state.timeout,
-      signals: state.signals,
-      processTracker: state.processTracker,
-      encoding: state.encoding,
-      shellOptions: { ...state.shellOptions },
-      beforeCommand: state.beforeCommand,
-      beforeCommandSync: state.beforeCommandSync,
+      ...this.#state,
+      printCommandLogger: this.#state.printCommandLogger.createChild(),
     };
   }
 
   #newWithState(action: (state: CommandBuilderState) => void): CommandBuilder {
-    const builder = new CommandBuilder();
     const state = this.#getClonedState();
     action(state);
-    builder.#state = state;
-    return builder;
+    return CommandBuilder.#fromState(state);
   }
 
   /** Spawns the command and returns a promise resolving to the command result.
@@ -404,10 +378,10 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
     return parseAndSpawnCommand(state, callerStack);
   }
 
-  #runSyncHooks(): CommandBuilderState {
+  #runSyncHooks(): Readonly<CommandBuilderState> {
     const callbacks = this.#state.beforeCommandSync;
     if (callbacks == null || callbacks.length === 0) {
-      return this.#getClonedState();
+      return this.#state;
     }
     let builder: CommandBuilder = this.#newWithState((state) => {
       state.beforeCommandSync = undefined;
@@ -418,20 +392,18 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
         builder = result;
       }
     }
-    return builder.#getClonedState();
+    return builder.#state;
   }
 
-  async #resolveStateForSpawn(): Promise<CommandBuilderState> {
+  async #resolveStateForSpawn(): Promise<Readonly<CommandBuilderState>> {
     // run sync hooks first (registration order within their kind), then async
-    let builder: CommandBuilder;
-    {
-      const syncState = this.#runSyncHooks();
-      builder = new CommandBuilder();
-      builder.#state = syncState;
-    }
+    const syncCallbacks = this.#state.beforeCommandSync;
+    let builder: CommandBuilder = syncCallbacks != null && syncCallbacks.length > 0
+      ? CommandBuilder.#fromState(this.#runSyncHooks())
+      : this;
     const callbacks = builder.#state.beforeCommand;
     if (callbacks == null || callbacks.length === 0) {
-      return builder.#getClonedState();
+      return builder.#state;
     }
     // strip the hooks before running them so the builder passed to each callback
     // can't accidentally recurse by appending to its own beforeCommand list
@@ -445,7 +417,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
       const result = (await (cb(proxy) as any)) as unknown;
       builder = unwrapCommandBuilder(result) ?? builder;
     }
-    return builder.#getClonedState();
+    return builder.#state;
   }
 
   /**
@@ -454,7 +426,9 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
   registerCommand(command: string, handleFn: CommandHandler): CommandBuilder {
     validateCommandName(command);
     return this.#newWithState((state) => {
-      state.commands[command] = handleFn;
+      const next: Record<string, CommandHandler> = Object.assign(Object.create(null), state.commands);
+      next[command] = handleFn;
+      state.commands = next;
     });
   }
 
@@ -462,11 +436,20 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    * Register multilple commands.
    */
   registerCommands(commands: Record<string, CommandHandler>): CommandBuilder {
-    let command: CommandBuilder = this;
-    for (const [key, value] of Object.entries(commands)) {
-      command = command.registerCommand(key, value);
+    const keys = Object.keys(commands);
+    if (keys.length === 0) {
+      return this;
     }
-    return command;
+    for (const key of keys) {
+      validateCommandName(key);
+    }
+    return this.#newWithState((state) => {
+      const next: Record<string, CommandHandler> = Object.assign(Object.create(null), state.commands);
+      for (const key of keys) {
+        next[key] = commands[key];
+      }
+      state.commands = next;
+    });
   }
 
   /**
@@ -474,7 +457,9 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    */
   unregisterCommand(command: string): CommandBuilder {
     return this.#newWithState((state) => {
-      delete state.commands[command];
+      const next: Record<string, CommandHandler> = Object.assign(Object.create(null), state.commands);
+      delete next[command];
+      state.commands = next;
     });
   }
 
@@ -593,10 +578,10 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
       state.combinedStdoutStderr = value;
       if (value) {
         if (state.stdout.kind !== "piped" && state.stdout.kind !== "inheritPiped") {
-          state.stdout.kind = "piped";
+          state.stdout = { kind: "piped", options: state.stdout.options };
         }
         if (state.stderr.kind !== "piped" && state.stderr.kind !== "inheritPiped") {
-          state.stderr.kind = "piped";
+          state.stderr = { kind: "piped", options: state.stderr.options };
         }
       }
     });
@@ -687,7 +672,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    * @remarks See the remarks on stdin. The same applies here.
    */
   stdinText(text: string): CommandBuilder {
-    return this.stdin(new TextEncoder().encode(text));
+    return this.stdin(textEncoder.encode(text));
   }
 
   /** Set the stdout kind. */
@@ -835,20 +820,22 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
   env(name: string, value: string | undefined): CommandBuilder;
   env(nameOrItems: string | Record<string, string | undefined>, value?: string) {
     return this.#newWithState((state) => {
+      const nextEnv: Record<string, string | undefined> = { ...state.env };
       if (typeof nameOrItems === "string") {
-        setEnv(state, nameOrItems, value);
+        setEnv(nextEnv, nameOrItems, value);
       } else {
-        for (const [key, value] of Object.entries(nameOrItems)) {
-          setEnv(state, key, value);
+        for (const key of Object.keys(nameOrItems)) {
+          setEnv(nextEnv, key, nameOrItems[key]);
         }
       }
+      state.env = nextEnv;
     });
 
-    function setEnv(state: CommandBuilderState, key: string, value: string | undefined) {
+    function setEnv(env: Record<string, string | undefined>, key: string, value: string | undefined) {
       if (isWindows) {
         key = key.toUpperCase();
       }
-      state.env[key] = value;
+      env[key] = value;
     }
   }
 
@@ -941,10 +928,16 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
     kind = kind === "both" ? "combined" : kind;
     return this.#newWithState((state) => {
       if (kind === "combined" || kind === "stdout") {
-        state.stdout.kind = getQuietKind(state.stdout.kind);
+        const nextKind = getQuietKind(state.stdout.kind);
+        if (nextKind !== state.stdout.kind) {
+          state.stdout = { kind: nextKind, options: state.stdout.options };
+        }
       }
       if (kind === "combined" || kind === "stderr") {
-        state.stderr.kind = getQuietKind(state.stderr.kind);
+        const nextKind = getQuietKind(state.stderr.kind);
+        if (nextKind !== state.stderr.kind) {
+          state.stderr = { kind: nextKind, options: state.stderr.options };
+        }
       }
     });
 
@@ -1020,7 +1013,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    */
   pipefail(value = true): CommandBuilder {
     return this.#newWithState((state) => {
-      state.shellOptions.pipefail = value;
+      state.shellOptions = { ...state.shellOptions, pipefail: value };
     });
   }
 
@@ -1042,11 +1035,10 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    */
   nullglob(value = true): CommandBuilder {
     return this.#newWithState((state) => {
-      state.shellOptions.nullglob = value;
-      if (value) {
+      state.shellOptions = value
         // nullglob and failglob are mutually exclusive
-        state.shellOptions.failglob = false;
-      }
+        ? { ...state.shellOptions, nullglob: true, failglob: false }
+        : { ...state.shellOptions, nullglob: false };
     });
   }
 
@@ -1065,7 +1057,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    */
   failglob(value = true): CommandBuilder {
     return this.#newWithState((state) => {
-      state.shellOptions.failglob = value;
+      state.shellOptions = { ...state.shellOptions, failglob: value };
     });
   }
 
@@ -1084,7 +1076,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    */
   globstar(value = true): CommandBuilder {
     return this.#newWithState((state) => {
-      state.shellOptions.globstar = value;
+      state.shellOptions = { ...state.shellOptions, globstar: value };
     });
   }
 
@@ -1105,7 +1097,7 @@ export class CommandBuilder implements PromiseLike<CommandResult> {
    */
   questionGlob(value = true): CommandBuilder {
     return this.#newWithState((state) => {
-      state.shellOptions.questionGlob = value;
+      state.shellOptions = { ...state.shellOptions, questionGlob: value };
     });
   }
 
@@ -1318,7 +1310,7 @@ export class CommandChild extends Promise<CommandResult> {
   }
 }
 
-export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: string) {
+export function parseAndSpawnCommand(state: Readonly<CommandBuilderState>, callerStack?: string) {
   if (state.command == null) {
     throw new Error("A command must be set before it can be spawned.");
   }
@@ -1487,7 +1479,7 @@ export function parseAndSpawnCommand(state: CommandBuilderState, callerStack?: s
     try {
       let list: SequentialList;
       try {
-        list = parseCommand(commandText);
+        list = parseCommand(commandText, commandRefs == null);
       } catch (err) {
         // the parser echoes the offending text, so keep the raw sentinels of
         // any interpolated command out of the message
@@ -2457,12 +2449,16 @@ function resolveTailWriterOptions(
 }
 
 export function buildEnv(
-  env: Record<string, string | undefined>,
+  env: Readonly<Record<string, string | undefined>>,
   clearEnv: boolean,
   caseInsensitive = isWindows,
   baseEnv?: Record<string, string>,
 ) {
   const result = clearEnv ? {} : baseEnv ? { ...baseEnv } : getRealEnvVars();
+  const envKeys = Object.keys(env);
+  if (envKeys.length === 0) {
+    return result;
+  }
   let upperToKey: Map<string, string> | undefined;
   if (caseInsensitive) {
     upperToKey = new Map();
@@ -2470,7 +2466,8 @@ export function buildEnv(
       upperToKey.set(key.toUpperCase(), key);
     }
   }
-  for (const [key, value] of Object.entries(env)) {
+  for (const key of envKeys) {
+    const value = env[key];
     if (upperToKey != null) {
       const upper = key.toUpperCase();
       const existing = upperToKey.get(upper);
@@ -2493,10 +2490,10 @@ export function buildEnv(
   return result;
 }
 
-function getUnsetEnvVars(env: Record<string, string | undefined>): string[] | undefined {
+function getUnsetEnvVars(env: Readonly<Record<string, string | undefined>>): string[] | undefined {
   let unset: string[] | undefined;
-  for (const [key, value] of Object.entries(env)) {
-    if (value == null) {
+  for (const key of Object.keys(env)) {
+    if (env[key] == null) {
       unset ??= [];
       unset.push(key);
     }
@@ -2536,8 +2533,10 @@ export function rawArg<T>(arg: T): RawArg<T> {
   return new RawArg(arg);
 }
 
+const commandNamePattern = /^[a-zA-Z0-9-_]+$/;
+
 function validateCommandName(command: string) {
-  if (command.match(/^[a-zA-Z0-9-_]+$/) == null) {
+  if (!commandNamePattern.test(command)) {
     throw new TypeError("Invalid command name");
   }
 }
@@ -2827,7 +2826,7 @@ function templateInner(
             handleReadableStream(() =>
               new ReadableStream({
                 start(controller) {
-                  controller.enqueue(new TextEncoder().encode(expr));
+                  controller.enqueue(textEncoder.encode(expr));
                   controller.close();
                 },
               })
@@ -3360,4 +3359,36 @@ async function* iterateLines(
       await child;
     }
   }
+}
+
+function defaultPrintCommandLogger(cmd: string) {
+  // deno-lint-ignore no-console
+  console.error(colors.white(">"), colors.blue(cmd));
+}
+
+function createDefaultCommandBuilderState(): CommandBuilderState {
+  return {
+    command: undefined,
+    combinedStdoutStderr: false,
+    stdin: "inherit",
+    stdout: defaultInheritWriter,
+    stderr: defaultInheritWriter,
+    tailDisplay: false,
+    errorTail: false,
+    noThrow: false,
+    env: emptyEnv,
+    cwd: undefined,
+    commands: builtInCommands,
+    clearEnv: false,
+    exportEnv: false,
+    printCommand: false,
+    printCommandLogger: new LoggerTreeBox(defaultPrintCommandLogger),
+    timeout: undefined,
+    signals: undefined,
+    processTracker: undefined,
+    encoding: undefined,
+    shellOptions: emptyShellOptions,
+    beforeCommand: undefined,
+    beforeCommandSync: undefined,
+  };
 }
